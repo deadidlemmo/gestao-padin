@@ -33,13 +33,11 @@
                   </span>
                 </div>
                 <small>{{ conflito.cargo }} · {{ conflito.periodo }}</small>
-                {% if not conflito.deferida %}
-                  <small>
-                    {{ formatar_datahora_brasil(conflito.solicitado_em, "Pedido em %d/%m/%Y às %H:%M:%S") or "Horário do pedido não registrado" }}
-                    {% if conflito.anterior %} · <strong>Enviado antes</strong>{% endif %}
-                    {% if conflito.selecionada %} · Também selecionada{% endif %}
-                  </small>
-                {% endif %}
+                <small>
+                  {{ formatar_datahora_brasil(conflito.solicitado_em, "Pedido em %d/%m/%Y às %H:%M:%S") or "Horário do pedido não registrado" }}
+                  {% if conflito.anterior %} · <strong>Enviado antes</strong>{% endif %}
+                  {% if conflito.selecionada %} · Também selecionada{% endif %}
+                </small>
               </li>
             {% endfor %}
           </ul>
