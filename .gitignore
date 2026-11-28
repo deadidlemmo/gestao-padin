@@ -57,6 +57,7 @@ Thumbs.db
 # Uploads / arquivos gerados
 # =========================
 uploads/
+assinaturas_servidores/
 static/fotos/
 *.pdf
 *.zip

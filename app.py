@@ -1,10 +1,12 @@
 import calendar
 import datetime
+import hashlib
 import io
 import json
 import os
 import smtplib
 import ssl
+from collections import defaultdict
 from datetime import date, timedelta
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -42,9 +44,9 @@ from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.units import cm, mm
 from reportlab.pdfgen import canvas
-from sqlalchemy import asc, case, func, inspect, or_, text
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import joinedload, selectinload
+from sqlalchemy import asc, case, func, inspect, or_, text, tuple_
+from sqlalchemy.orm import contains_eager, joinedload, selectinload
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
 
@@ -3094,10 +3096,22 @@ def _assinatura_diretora_abs_path():
     return None
 
 
+def _assinatura_servidor_abs_path(usuario):
+    rf = (usuario.registro or "").strip()
+    if not re.fullmatch(r"[0-9]+", rf):
+        return None
+
+    # O arquivo deve permanecer no volume privado, vinculado ao RF exato.
+    path = _upload_base_dir() / "assinaturas_servidores" / f"{rf}.png"
+    if path.resolve() != path or path.is_relative_to(Path(current_app.static_folder).resolve()):
+        return None
+    return str(path) if path.is_file() else None
+
+
 def gerar_declaracao_ponto_pdf(agendamento, usuario) -> str:
     """
     Gera a declaracao institucional para justificativa do ponto eletronico.
-    Em deferidos, aplica a imagem de assinatura/carimbo da chefia se existir.
+    Em deferidos, aplica as imagens cadastradas para o servidor e a chefia.
     """
     from reportlab.pdfbase.pdfmetrics import stringWidth
 
@@ -3265,7 +3279,29 @@ def gerar_declaracao_ponto_pdf(agendamento, usuario) -> str:
     sig_x = left + stringWidth(assinatura_servidor, body_font, body_size) + 4
     c.line(sig_x, y - 2, right, y - 2)
 
-    y -= 34
+    assinou_servidor = False
+    if deferido and usuario and usuario.id == agendamento.funcionario_id:
+        try:
+            assinatura_path = _assinatura_servidor_abs_path(usuario)
+            if assinatura_path:
+                img_w = min(62 * mm, right - sig_x)
+                c.drawImage(
+                    ImageReader(assinatura_path),
+                    sig_x + (right - sig_x - img_w) / 2,
+                    y - 3 * mm,
+                    width=img_w,
+                    height=12 * mm,
+                    preserveAspectRatio=True,
+                    mask="auto",
+                )
+                assinou_servidor = True
+        except Exception:
+            current_app.logger.exception(
+                "Falha ao inserir assinatura do servidor na declaracao %s",
+                agendamento.id,
+            )
+
+    y -= 42 if assinou_servidor else 34
     assinatura_chefia = "Assinatura da Chefia imediata:"
     c.drawString(left, y, assinatura_chefia)
     sig_x = left + stringWidth(assinatura_chefia, body_font, body_size) + 4
@@ -5594,785 +5630,797 @@ def atualizar_conferido():
 
 
 # ===========================================
-# DEFERIR FOLGAS (com lote_id para LM por período)
-# - Se o agendamento tiver lote_id (LM), deferir/indeferir 1 vez atualiza TODOS do lote
-# - Envia 1 e-mail (do lote) e gera 1 protocolo (do “registro principal”)
+# DEFERIR FOLGAS
 # ===========================================
-import datetime
-from collections import defaultdict
+_FOLGA_PENDENTE = ("em_espera", "pendente")
 
-from sqlalchemy import asc, func
+
+def _chave_solicitacao_folga(folga):
+    if folga.motivo == "LM" and folga.lote_id:
+        return (folga.funcionario_id, folga.lote_id)
+    return (folga.id,)
+
+
+def _agrupar_solicitacoes_folga(registros):
+    grupos = defaultdict(list)
+    for folga in sorted(registros, key=lambda f: (f.data, f.id)):
+        grupos[_chave_solicitacao_folga(folga)].append(folga)
+    return grupos
+
+
+def _ordem_solicitacao_folga(folga):
+    return (folga.solicitado_em or datetime.datetime.max, folga.id)
+
+
+def _periodo_solicitacao_folga(registros):
+    return registros[0].data, max(f.data_fim or f.data for f in registros)
+
+
+def _formatar_periodo_folga(inicio, fim):
+    data = inicio.strftime("%d/%m/%Y")
+    return data if inicio == fim else f"{data} a {fim:%d/%m/%Y}"
+
+
+def _carregar_selecao_folgas(ids):
+    alvos = Agendamento.query.filter(Agendamento.id.in_(ids)).all()
+    chaves = {_chave_solicitacao_folga(folga) for folga in alvos}
+    lotes = [chave for chave in chaves if len(chave) == 2]
+    filtro = Agendamento.id.in_(ids)
+    if lotes:
+        filtro = or_(
+            filtro,
+            (Agendamento.motivo == "LM")
+            & tuple_(Agendamento.funcionario_id, Agendamento.lote_id).in_(lotes),
+        )
+    registros = (
+        Agendamento.query.filter(filtro)
+        .options(selectinload(Agendamento.funcionario))
+        .order_by(Agendamento.id)
+        .populate_existing()
+        .with_for_update()
+        .all()
+    )
+    pendentes = []
+    indisponiveis = len(ids) - len(alvos)
+    for grupo in _agrupar_solicitacoes_folga(registros).values():
+        if all(folga.status in _FOLGA_PENDENTE for folga in grupo):
+            pendentes.append(grupo)
+        else:
+            indisponiveis += 1
+    return sorted(pendentes, key=lambda g: _ordem_solicitacao_folga(g[0])), indisponiveis
+
+
+def _dados_conflitos_folgas(grupos):
+    cargos = {(g[0].funcionario.cargo or "").strip().lower() for g in grupos} - {""}
+    if not cargos:
+        return []
+
+    periodos = [_periodo_solicitacao_folga(grupo) for grupo in grupos]
+    registros = (
+        Agendamento.query.join(User, Agendamento.funcionario_id == User.id)
+        .options(contains_eager(Agendamento.funcionario))
+        .filter(
+            func.lower(func.trim(User.cargo)).in_(cargos),
+            Agendamento.status.in_((*_FOLGA_PENDENTE, "deferido")),
+            Agendamento.data <= max(fim for _, fim in periodos),
+            func.coalesce(Agendamento.data_fim, Agendamento.data)
+            >= min(inicio for inicio, _ in periodos),
+        )
+        .all()
+    )
+
+    candidatos = defaultdict(list)
+    for folga in sorted(registros, key=lambda f: (f.data, f.id)):
+        # Um lote legado pode ter dias com status diferentes.
+        candidatos[(_chave_solicitacao_folga(folga), folga.status == "deferido")].append(folga)
+
+    selecionadas = {_chave_solicitacao_folga(g[0]) for g in grupos}
+    avisos = []
+    for grupo, (inicio, fim) in zip(grupos, periodos):
+        folga = grupo[0]
+        cargo = (folga.funcionario.cargo or "").strip().lower()
+        conflitos = []
+        for (chave, deferida), outros in candidatos.items():
+            outro = outros[0]
+            if outro.funcionario_id == folga.funcionario_id:
+                continue
+            if (outro.funcionario.cargo or "").strip().lower() != cargo:
+                continue
+            outro_inicio, outro_fim = _periodo_solicitacao_folga(outros)
+            comum_inicio = max(inicio, outro_inicio)
+            comum_fim = min(fim, outro_fim)
+            if comum_inicio > comum_fim:
+                continue
+            anterior = (
+                not deferida
+                and outro.solicitado_em is not None
+                and folga.solicitado_em is not None
+                and outro.solicitado_em < folga.solicitado_em
+            )
+            conflitos.append(
+                {
+                    "id": outro.id,
+                    "nome": outro.funcionario.nome,
+                    "cargo": outro.funcionario.cargo,
+                    "periodo": _formatar_periodo_folga(comum_inicio, comum_fim),
+                    "solicitado_em": outro.solicitado_em,
+                    "deferida": deferida,
+                    "anterior": anterior,
+                    "selecionada": not deferida and chave in selecionadas,
+                }
+            )
+        if conflitos:
+            conflitos.sort(
+                key=lambda c: (
+                    not c["deferida"],
+                    c["solicitado_em"] or datetime.datetime.max,
+                    c["id"],
+                )
+            )
+            avisos.append(
+                {
+                    "id": folga.id,
+                    "nome": folga.funcionario.nome,
+                    "cargo": folga.funcionario.cargo,
+                    "periodo": _formatar_periodo_folga(inicio, fim),
+                    "solicitado_em": folga.solicitado_em,
+                    "conflitos": conflitos,
+                }
+            )
+    return avisos
+
+
+def _resumo_revisao_folgas(grupos, avisos, ids):
+    # O token vincula a confirmacao exatamente aos nomes, periodos e status vistos.
+    dados = {
+        "admin_id": current_user.id,
+        "ids": ids,
+        "pendentes": [
+            (g[0].id, g[0].motivo, _periodo_solicitacao_folga(g)) for g in grupos
+        ],
+        "avisos": avisos,
+    }
+    return hashlib.sha256(json.dumps(dados, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _registrar_decisao_folga(grupo, status):
+    folga = grupo[0]
+    usuario = folga.funcionario
+    consome_bh = status == "deferido" and folga.motivo == "BH"
+    if consome_bh:
+        total_minutos = (folga.horas or 0) * 60 + (folga.minutos or 0)
+        if _calcular_bh_usuario(usuario.id, usuario)["saldo_disponivel_min"] < total_minutos:
+            return False
+        db.session.add(
+            BancoDeHoras(
+                funcionario_id=usuario.id,
+                horas=folga.horas or 0,
+                minutos=folga.minutos or 0,
+                total_minutos=total_minutos,
+                data_realizacao=folga.data,
+                motivo=folga.motivo,
+                status="Deferida",
+                data_criacao=datetime.datetime.utcnow(),
+            )
+        )
+
+    for registro in grupo:
+        registro.status = status
+
+    if consome_bh:
+        usuario.banco_horas = _calcular_bh_usuario(usuario.id, usuario)["saldo_disponivel_min"]
+    return True
+
+
+def _comunicar_decisao_folga(folga_principal, usuario, novo_status, periodo_str):
+    falhou = False
+    # ✅ Protocolo: 1x (para o principal)
+    try:
+        gerar_protocolo_agendamento_pdf(folga_principal, usuario)
+    except Exception:
+        current_app.logger.exception(
+            "Falha ao regenerar protocolo PDF do agendamento %s",
+            folga_principal.id,
+        )
+        falhou = True
+
+    if novo_status == "deferido" and _agendamento_tem_declaracao_ponto(
+        folga_principal
+    ):
+        try:
+            gerar_declaracao_ponto_pdf(folga_principal, usuario)
+        except Exception:
+            current_app.logger.exception(
+                "Falha ao gerar declaracao de ponto do agendamento %s",
+                folga_principal.id,
+            )
+            falhou = True
+
+    try:
+        motivo_n = (folga_principal.motivo or "Agendamento").strip()
+        decisao_n = (
+            "deferido" if novo_status == "deferido" else "indeferido"
+        )
+        _create_user_notification(
+            usuario.id,
+            f"Agendamento {decisao_n}",
+            body=f"{motivo_n} de {periodo_str} foi {decisao_n}.",
+            level="success" if novo_status == "deferido" else "danger",
+            url=url_for("minhas_justificativas"),
+            kind=f"agendamento_{decisao_n}",
+            entity_type="agendamento",
+            entity_id=folga_principal.id,
+        )
+    except Exception:
+        current_app.logger.exception(
+            "Falha ao preparar notificacao de decisao do agendamento %s",
+            folga_principal.id,
+        )
+        falhou = True
+
+    # =========================
+    # E-mails de notificação (PADRÃO PREMIUM)
+    # ✅ LOTE LM: 1 e-mail (usa folga_principal + período do lote)
+    # =========================
+    def _escape(s):
+        if s is None:
+            return ""
+        return (
+            str(s)
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace('"', "&quot;")
+            .replace("'", "&#39;")
+        )
+
+    def _format_tempo_bh(h, m):
+        h = int(h or 0)
+        m = int(m or 0)
+        parts = []
+        if h > 0:
+            parts.append(f"{h}h")
+        if m > 0:
+            parts.append(f"{m}min")
+        return " ".join(parts) if parts else "0min"
+
+    def build_email_html(
+        title, greeting_name, lead, paragraphs, summary_rows, note_lines=None
+    ):
+        greeting_name = _escape(greeting_name)
+        title = _escape(title)
+        note_lines = note_lines or []
+
+        p_html = ""
+        for p in paragraphs:
+            if p:
+                p_html += f'<p style="margin:0 0 12px 0;">{p}</p>'
+
+        rows_html = ""
+        for k, v in summary_rows:
+            if v is None or v == "":
+                continue
+            rows_html += f"""
+              <tr>
+                <td style="padding:10px 12px;border-top:1px solid #EAEAEA;color:#555;font-weight:600;white-space:nowrap;">
+                  {_escape(k)}
+                </td>
+                <td style="padding:10px 12px;border-top:1px solid #EAEAEA;color:#222;">
+                  {v}
+                </td>
+              </tr>
+            """
+
+        notes_html = ""
+        if note_lines:
+            li = "".join(
+                [
+                    f"<li style='margin:0 0 6px 0;'>{x}</li>"
+                    for x in note_lines
+                    if x
+                ]
+            )
+            notes_html = f"""
+              <div style="margin-top:14px;padding:12px 12px;border:1px dashed #D7D7D7;border-radius:10px;background:#FAFAFA;">
+                <div style="font-weight:700;color:#333;margin-bottom:8px;">Observações</div>
+                <ul style="margin:0 0 0 18px;padding:0;color:#444;">
+                  {li}
+                </ul>
+              </div>
+            """
+
+        return f"""
+        <html>
+          <body style="margin:0;padding:0;background:#F4F6F8;">
+            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#F4F6F8;padding:24px 0;">
+              <tr>
+                <td align="center" style="padding:0 12px;">
+                  <table role="presentation" width="640" cellspacing="0" cellpadding="0" style="width:100%;max-width:640px;background:#FFFFFF;border-radius:14px;overflow:hidden;border:1px solid #E6E6E6;">
+                    <tr>
+                      <td style="padding:18px 20px;background:#0F172A;color:#FFFFFF;">
+                        <div style="font-size:14px;opacity:.9;">E.M José Padin Mouta</div>
+                        <div style="font-size:20px;font-weight:800;margin-top:6px;letter-spacing:0.2px;">{title}</div>
+                      </td>
+                    </tr>
+
+                    <tr>
+                      <td style="padding:20px 20px 6px 20px;color:#111827;font-family:Arial,sans-serif;line-height:1.6;">
+                        <p style="margin:0 0 12px 0;">Prezado(a) Senhor(a) <strong>{greeting_name}</strong>,</p>
+                        <p style="margin:0 0 14px 0;color:#111827;">
+                          {lead}
+                        </p>
+
+                        {p_html}
+
+                        <div style="margin:16px 0 10px 0;font-weight:800;color:#111827;">Resumo</div>
+
+                        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border:1px solid #EAEAEA;border-radius:12px;overflow:hidden;">
+                          {rows_html}
+                        </table>
+
+                        {notes_html}
+
+                        <div style="margin-top:18px;border-top:1px solid #EEEEEE;padding-top:14px;color:#374151;">
+                          <p style="margin:0 0 4px 0;">Atenciosamente,</p>
+                          <p style="margin:0;font-weight:700;">Nilson Cruz</p>
+                          <p style="margin:0;">Secretário da Unidade Escolar</p>
+                          <p style="margin:0;">3496-5321</p>
+                          <p style="margin:0;">E.M José Padin Mouta</p>
+                        </div>
+                      </td>
+                    </tr>
+
+                    <tr>
+                      <td style="padding:12px 20px;background:#FAFAFA;color:#6B7280;font-size:12px;font-family:Arial,sans-serif;">
+                        Mensagem automática do sistema para fins administrativos.
+                      </td>
+                    </tr>
+                  </table>
+                </td>
+              </tr>
+            </table>
+          </body>
+        </html>
+        """
+
+    def build_email_text(
+        subject_title,
+        greeting_name,
+        lead,
+        paragraphs,
+        summary_rows,
+        note_lines=None,
+    ):
+        note_lines = note_lines or []
+        lines = []
+        lines.append(f"E.M José Padin Mouta – {subject_title}")
+        lines.append("")
+        lines.append(f"Prezado(a) Senhor(a) {greeting_name},")
+        lines.append("")
+        lines.append(lead)
+        lines.append("")
+        for p in paragraphs:
+            if p:
+                txt = (
+                    p.replace("<strong>", "")
+                    .replace("</strong>", "")
+                    .replace("<u>", "")
+                    .replace("</u>", "")
+                )
+                lines.append(txt)
+                lines.append("")
+        lines.append("Resumo:")
+        for k, v in summary_rows:
+            if v is None or v == "":
+                continue
+            vv = (
+                str(v)
+                .replace("<strong>", "")
+                .replace("</strong>", "")
+                .replace("<span", "")
+                .replace("</span>", "")
+            )
+            lines.append(f"- {k}: {vv}")
+        if note_lines:
+            lines.append("")
+            lines.append("Observações:")
+            for n in note_lines:
+                if n:
+                    lines.append(f"- {n}")
+        lines.append("")
+        lines.append("Atenciosamente,")
+        lines.append("Nilson Cruz")
+        lines.append("Secretário da Unidade Escolar")
+        lines.append("3496-5321")
+        lines.append("E.M José Padin Mouta")
+        return "\n".join(lines)
+
+    # Mapeamento amigável
+    descricao_motivo = {
+        "AB": "Abonada (AB)",
+        "BH": "Banco de Horas (BH)",
+        "DS": "Doação de Sangue (DS)",
+        "TRE": "TRE",
+        "LM": "Licença Médica (LM)",
+        "FS": "Falta Simples (FS)",
+        "DL": "Dispensa Legal (DL)",
+    }.get(folga_principal.motivo, "Agendamento")
+
+    tempo_bh = _format_tempo_bh(folga_principal.horas, folga_principal.minutos)
+    data_ref_str = (
+        folga_principal.data_referencia.strftime("%d/%m/%Y")
+        if getattr(folga_principal, "data_referencia", None)
+        else None
+    )
+    nome_substituto = getattr(folga_principal, "nome_substituto", None)
+    cargo_usuario = getattr(usuario, "cargo", None) or "—"
+    decisao = "DEFERIDO" if novo_status == "deferido" else "INDEFERIDO"
+
+    badge_decisao = (
+        "<span style='font-weight:800;color:#16A34A;'>DEFERIDO</span>"
+        if novo_status == "deferido"
+        else "<span style='font-weight:800;color:#DC2626;'>INDEFERIDO</span>"
+    )
+
+    resumo = [
+        ("Protocolo", f"<strong>#{_escape(folga_principal.id)}</strong>"),
+        ("Servidor(a)", f"<strong>{_escape(usuario.nome)}</strong>"),
+        ("Cargo", _escape(cargo_usuario)),
+        ("Motivo", f"<strong>{_escape(descricao_motivo)}</strong>"),
+        ("Período", f"<strong>{_escape(periodo_str)}</strong>"),
+        ("Decisão", badge_decisao),
+    ]
+
+    if folga_principal.motivo == "BH":
+        resumo.append(("Tempo (BH)", f"<strong>{_escape(tempo_bh)}</strong>"))
+        if data_ref_str:
+            resumo.append(("Data de referência", _escape(data_ref_str)))
+
+    if nome_substituto:
+        resumo.append(("Substituição", "Sim"))
+        resumo.append(
+            ("Substituto", f"<strong>{_escape(nome_substituto)}</strong>")
+        )
+    else:
+        resumo.append(("Substituição", "Não"))
+
+    notes = []
+    motivo_comunicacao = folga_principal.motivo in ("LM", "DL", "DS", "FS")
+
+    if novo_status == "deferido":
+        if folga_principal.motivo == "LM":
+            assunto = "E.M José Padin Mouta – Ciência de Licença Médica (LM) registrada"
+            title = "Ciência administrativa – Licença Médica (LM)"
+            lead = (
+                f"A direção <strong>tomou ciência</strong> da sua comunicação de "
+                f"<strong>Licença Médica (LM)</strong> para o período <strong>{_escape(periodo_str)}</strong>."
+            )
+            paragraphs = [
+                "Este retorno é <strong>administrativo</strong>, para organização interna (cobertura/substituição).",
+                "<strong>Importante:</strong> concessão/homologação/indeferimento de LM é responsabilidade da <strong>Prefeitura/órgão central</strong>. "
+                "A escola <strong>não defere nem indefere</strong> Licença Médica.",
+                "No sistema, o status <strong style='color:#16A34A;'>DEFERIDO</strong> indica apenas <strong>ciência administrativa</strong>.",
+            ]
+        else:
+            assunto = (
+                "E.M José Padin Mouta – Solicitação deferida"
+                if not motivo_comunicacao
+                else "E.M José Padin Mouta – Ciência registrada"
+            )
+            title = (
+                "Solicitação deferida"
+                if not motivo_comunicacao
+                else "Ciência administrativa"
+            )
+            lead = (
+                f"Sua solicitação de <strong>{_escape(descricao_motivo)}</strong> "
+                f"para o período <strong>{_escape(periodo_str)}</strong> foi <strong style='color:#16A34A;'>DEFERIDA</strong>."
+            )
+            paragraphs = [
+                "Caso precise de ajustes, procure a secretaria da unidade."
+            ]
+
+        if nome_substituto:
+            notes.append(
+                f"Substituição registrada: <strong>{_escape(nome_substituto)}</strong>."
+            )
+
+    else:
+        if motivo_comunicacao:
+            assunto = (
+                "E.M José Padin Mouta – Atualização de registro (indeferido)"
+            )
+            title = "Atualização de registro – Indeferido"
+            lead = (
+                f"Seu registro de <strong>{_escape(descricao_motivo)}</strong> para o período "
+                f"<strong>{_escape(periodo_str)}</strong> foi marcado como <strong style='color:#DC2626;'>INDEFERIDO</strong> no sistema."
+            )
+            paragraphs = [
+                "Este retorno é administrativo. Se houver necessidade de correção/reenvio de informação, "
+                "favor entrar em contato com a secretaria da unidade.",
+            ]
+            if folga_principal.motivo == "LM":
+                notes.append(
+                    "Licença Médica: concessão/homologação é responsabilidade do órgão central. A escola não concede LM."
+                )
+            if folga_principal.motivo in ("DL", "DS", "FS"):
+                notes.append(
+                    "Quando aplicável, o status no sistema é apenas sinalização/organização interna."
+                )
+        else:
+            assunto = "E.M José Padin Mouta – Solicitação indeferida"
+            title = "Solicitação indeferida"
+            lead = (
+                f"Sua solicitação de <strong>{_escape(descricao_motivo)}</strong> para o período "
+                f"<strong>{_escape(periodo_str)}</strong> foi <strong style='color:#DC2626;'>INDEFERIDA</strong>."
+            )
+            paragraphs = [
+                "Para esclarecimentos, procure a direção/secretaria da unidade."
+            ]
+
+    mensagem_html = build_email_html(
+        title=title,
+        greeting_name=usuario.nome,
+        lead=lead,
+        paragraphs=paragraphs,
+        summary_rows=resumo,
+        note_lines=notes,
+    )
+
+    mensagem_texto = build_email_text(
+        subject_title=title,
+        greeting_name=usuario.nome,
+        lead=f"Atualização do seu registro: {descricao_motivo} – {periodo_str} – {decisao}.",
+        paragraphs=[
+            "Este e-mail é uma notificação automática do sistema.",
+            (
+                "LM/DL/DS/FS: o fluxo no sistema é administrativo (ciência/sinalização)."
+                if motivo_comunicacao
+                else "Solicitações: o status indica decisão administrativa no sistema."
+            ),
+        ],
+        summary_rows=[
+            ("Protocolo", f"#{folga_principal.id}"),
+            ("Motivo", descricao_motivo),
+            ("Período", periodo_str),
+            ("Decisão", decisao),
+            ("Tempo (BH)", tempo_bh if folga_principal.motivo == "BH" else ""),
+            (
+                "Data de referência",
+                data_ref_str if folga_principal.motivo == "BH" else "",
+            ),
+            ("Substituição", "Sim" if nome_substituto else "Não"),
+            ("Substituto", nome_substituto or ""),
+        ],
+        note_lines=[
+            (
+                "Licença Médica: concessão/homologação é responsabilidade do órgão central."
+                if folga_principal.motivo == "LM"
+                else None
+            ),
+        ],
+    )
+
+    try:
+        enviar_email(usuario.email, assunto, mensagem_html, mensagem_texto)
+    except Exception:
+        current_app.logger.exception(
+            "Falha ao enviar e-mail de decisão do agendamento %s",
+            folga_principal.id,
+        )
+        falhou = True
+
+    # =========================
+    # BOTBOT/WhatsApp para decisão de agendamento
+    # =========================
+    try:
+        if novo_status == "deferido":
+            titulo_botbot = "✅ *Solicitação deferida*"
+            texto_principal = "Sua solicitação foi analisada e *deferida* pela administração da unidade."
+            status_emoji = "✅"
+            orientacao_final = "A informação já consta no Portal do Servidor."
+        else:
+            titulo_botbot = "❌ *Solicitação indeferida*"
+            texto_principal = "Sua solicitação foi analisada e, no momento, foi *indeferida* pela administração da unidade."
+            status_emoji = "❌"
+            orientacao_final = (
+                "Para mais informações, consulte a administração da unidade."
+            )
+
+        mensagem_botbot = (
+            f"{titulo_botbot}\n\n"
+            f"Olá, {usuario.nome}.\n\n"
+            f"{texto_principal}\n\n"
+            f"📌 *Tipo:* {descricao_motivo}\n"
+            f"📅 *Data/Período:* {periodo_str}\n"
+            f"{status_emoji} *Status:* {decisao}\n"
+            f"🧾 *Protocolo:* #{folga_principal.id}\n"
+        )
+
+        if folga_principal.motivo == "BH":
+            mensagem_botbot += f"⏱️ *Tempo utilizado:* {tempo_bh}\n"
+            if data_ref_str:
+                mensagem_botbot += f"📆 *Data de referência:* {data_ref_str}\n"
+
+        if nome_substituto:
+            mensagem_botbot += f"👥 *Substituto:* {nome_substituto}\n"
+
+        if folga_principal.motivo == "LM":
+            mensagem_botbot += (
+                "\nℹ️ *Observação:* a escola registra ciência administrativa da Licença Médica. "
+                "A concessão/homologação depende do órgão central.\n"
+            )
+
+        mensagem_botbot += (
+            f"\n{orientacao_final}\n\n"
+            f"_Mensagem automática da E.M. José Padin Mouta._"
+        )
+
+        enviar_botbot_texto(usuario, mensagem_botbot)
+
+    except Exception:
+        current_app.logger.exception(
+            "Falha ao preparar/enviar BotBot da decisão do agendamento %s",
+            folga_principal.id,
+        )
+    return not falhou
 
 
 @app.route("/deferir_folgas", methods=["GET", "POST"])
 @login_required
 def deferir_folgas():
-    # ---------- helpers ----------
-    def _get_dt_ini(ag):
-        return getattr(ag, "data", None)
+    administrador = current_user.tipo == "administrador"
+    endpoint = url_for("deferir_folgas")
+    quer_json = request.accept_mimetypes.best == "application/json"
 
-    def _get_dt_fim(ag):
-        return getattr(ag, "data_fim", None) or getattr(ag, "data", None)
+    def voltar():
+        return jsonify(redirect=endpoint) if quer_json else redirect(endpoint, code=303)
 
-    def _fmt_periodo(dt_ini, dt_fim):
-        if not dt_ini:
-            return "Sem data"
-        if not dt_fim or dt_fim == dt_ini:
-            return dt_ini.strftime("%d/%m/%Y")
-        return f"{dt_ini.strftime('%d/%m/%Y')} → {dt_fim.strftime('%d/%m/%Y')}"
-
-    def _has_lote_support():
-        return hasattr(Agendamento, "lote_id")
-
-    def _is_lote_lm(ag):
-        if not _has_lote_support():
-            return False
-        lote = getattr(ag, "lote_id", None)
-        return bool(lote) and (getattr(ag, "motivo", "").upper() == "LM")
-
-    def _load_lote_regs(ag):
-        """
-        Carrega TODOS os agendamentos do mesmo lote (para LM por período).
-        Restringe por funcionario_id + lote_id + motivo=LM.
-        """
-        lote_id = getattr(ag, "lote_id", None)
-        if not lote_id:
-            return []
-        return (
-            Agendamento.query.filter(
-                Agendamento.funcionario_id == ag.funcionario_id,
-                Agendamento.lote_id == lote_id,
-                Agendamento.motivo == "LM",
-            )
-            .order_by(asc(Agendamento.data))
-            .all()
+    def renderizar(revisao=None, selecionadas=()):
+        query = Agendamento.query.options(joinedload(Agendamento.funcionario)).filter(
+            Agendamento.status.in_(_FOLGA_PENDENTE)
         )
+        if not administrador:
+            query = query.filter(Agendamento.funcionario_id == current_user.id)
 
-    def buscar_folgas():
-        # mantém exatamente o mesmo comportamento (admin vê tudo; user vê só dele)
-        if current_user.tipo == "administrador":
-            folgas_query = (
-                db.session.query(Agendamento)
-                .join(User, Agendamento.funcionario_id == User.id)
-                .filter(Agendamento.status.in_(["em_espera", "pendente"]))
-                .order_by(asc(User.cargo))
-            )
-        else:
-            folgas_query = (
-                db.session.query(Agendamento)
-                .join(User, Agendamento.funcionario_id == User.id)
-                .filter(
-                    Agendamento.funcionario_id == current_user.id,
-                    Agendamento.status.in_(["em_espera", "pendente"]),
-                )
-                .order_by(asc(User.cargo))
-            )
-        return folgas_query.all()
-
-    def gerar_avisos(folgas_em_espera):
-        """
-        Detecta conflito por SOBREPOSIÇÃO de período:
-          outro.data <= fim_atual  AND  coalesce(outro.data_fim, outro.data) >= ini_atual
-
-        ✅ Dedup de avisos para LM em lote (para não repetir o mesmo alerta 8x).
-        """
-        avisos = []
-        if current_user.tipo != "administrador":
-            return avisos
-
-        seen_lotes = set()  # (funcionario_id, lote_id)
-
-        for folga_espera in folgas_em_espera:
-            # dedup para lote LM
-            if _is_lote_lm(folga_espera):
-                key = (
-                    folga_espera.funcionario_id,
-                    getattr(folga_espera, "lote_id", None),
-                )
-                if key in seen_lotes:
-                    continue
-                seen_lotes.add(key)
-
-            cargo = folga_espera.funcionario.cargo or "Sem Cargo Definido"
-
-            dt_ini = _get_dt_ini(folga_espera)
-            dt_fim = _get_dt_fim(folga_espera)
-
-            if not dt_ini:
-                continue
-
-            other_end = func.coalesce(Agendamento.data_fim, Agendamento.data)
-
-            conflitos = (
-                db.session.query(
-                    User.nome,
-                    Agendamento.data.label("dt_ini"),
-                    other_end.label("dt_fim"),
-                )
-                .join(Agendamento, Agendamento.funcionario_id == User.id)
-                .filter(
-                    User.cargo == cargo,
-                    Agendamento.id != folga_espera.id,
-                    Agendamento.status.in_(["deferido", "em_espera", "pendente"]),
-                    Agendamento.data <= dt_fim,
-                    other_end >= dt_ini,
-                )
-                .all()
-            )
-
-            if conflitos:
-                linhas = ""
-
-                linhas += f"""
-                <tr>
-                    <td>
-                        <span class="status-dot dot-warning"></span> {folga_espera.funcionario.nome}
-                    </td>
-                    <td>{cargo}</td>
-                    <td>{_fmt_periodo(dt_ini, dt_fim)}</td>
-                    <td><span class="badge bg-warning text-dark">Em espera</span></td>
-                </tr>
-                """
-
-                for nome, c_ini, c_fim in conflitos:
-                    linhas += f"""
-                    <tr>
-                        <td>
-                            <span class="status-dot dot-success"></span> {nome}
-                        </td>
-                        <td>{cargo}</td>
-                        <td>{_fmt_periodo(c_ini, c_fim)}</td>
-                        <td><span class="badge bg-success">Agendado</span></td>
-                    </tr>
-                    """
-
-                mensagem = f"""
-                <div class="card shadow-sm border-0 mb-3 premium-alert">
-                    <div class="card-body p-0">
-                        <div class="table-responsive">
-                            <table class="table table-sm table-striped mb-0 align-middle">
-                                <thead class="table-light">
-                                    <tr>
-                                        <th>Funcionário</th>
-                                        <th>Cargo</th>
-                                        <th>Período</th>
-                                        <th>Status</th>
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    {linhas}
-                                </tbody>
-                            </table>
-                        </div>
-                    </div>
-                </div>
-                """
-                avisos.append(mensagem)
-
-        return avisos
-
-    def _render_deferir_folgas(folgas, avisos):
-        folgas_por_cargo = defaultdict(list)
-        for f in folgas:
-            cargo = f.funcionario.cargo or "Sem Cargo Definido"
-            folgas_por_cargo[cargo].append(f)
+        por_cargo = defaultdict(list)
+        grupos = _agrupar_solicitacoes_folga(query.all()).values()
+        for grupo in sorted(
+            grupos,
+            key=lambda g: (
+                (g[0].funcionario.cargo or "").strip().lower(),
+                _ordem_solicitacao_folga(g[0]),
+            ),
+        ):
+            folga = grupo[0]
+            cargo = folga.funcionario.cargo or "Sem Cargo Definido"
+            por_cargo[cargo].append(folga)
 
         return render_template(
             "deferir_folgas.html",
-            folgas_por_cargo=folgas_por_cargo,
-            avisos=avisos,
+            folgas_por_cargo=por_cargo,
+            administrador=administrador,
+            revisao=revisao,
+            selecionadas=selecionadas,
             formatar_datahora_brasil=formatar_datahora_brasil,
         )
 
-    # ---------- GET ----------
-    folgas = buscar_folgas()
-    avisos = gerar_avisos(folgas)
+    if request.method == "GET":
+        return renderizar()
+    if not administrador:
+        abort(403)
 
-    # ---------- POST ----------
-    if request.method == "POST":
-        folga_id = request.form.get("folga_id")
-        novo_status = (request.form.get("status") or "").strip().lower()
-        folga = Agendamento.query.get(folga_id)
+    status = (request.form.get("status") or "").strip().lower()
+    em_lote = "folga_ids" in request.form or request.form.get("em_lote") == "1"
+    raw_ids = request.form.getlist("folga_ids" if em_lote else "folga_id")
+    try:
+        ids = sorted({int(valor) for valor in raw_ids})
+    except ValueError:
+        ids = []
+    if (
+        not ids
+        or not all(0 < id_ <= 2147483647 for id_ in ids)
+        or status not in ("deferido", "indeferido")
+        or (status == "indeferido" and len(ids) != 1)
+    ):
+        flash("Selecione uma solicitação válida para registrar a decisão.", "warning")
+        return voltar()
 
-        if not folga:
-            flash("Agendamento não encontrado.", "danger")
-            return redirect(url_for("deferir_folgas"))
+    decididas = []
+    sem_saldo = []
+    tre_usuarios = set()
+    try:
+        if db.engine.dialect.name == "postgresql":
+            # Outra decisao espera ate que status e saldos deste lote sejam gravados.
+            db.session.execute(text(
+                "SELECT pg_advisory_xact_lock(hashtext('folga_system.decisao_folgas'))"
+            ))
 
-        if novo_status not in ("deferido", "indeferido"):
-            flash("Status inválido.", "danger")
-            return redirect(url_for("deferir_folgas"))
-
-        usuario = User.query.get(folga.funcionario_id)
-
-        # ==========================================================
-        # ✅ NOVO: se for LM em LOTE => atualiza TODOS do lote
-        # - 1 commit
-        # - 1 protocolo (registro principal)
-        # - 1 e-mail
-        # ==========================================================
-        lote_regs = []
-        if _is_lote_lm(folga):
-            lote_regs = _load_lote_regs(folga)
-
-        # Decide quem representa o “registro principal” (para protocolo/e-mail)
-        folga_principal = None
-        if lote_regs:
-            folga_principal = lote_regs[0]
-        else:
-            folga_principal = folga
-
-        # Banco de horas: ao deferir, registra movimento de consumo.
-        # (não aplica para lote LM)
-        if not lote_regs and folga.motivo == "BH" and novo_status == "deferido":
-            total_minutos = (folga.horas or 0) * 60 + (folga.minutos or 0)
-            resumo_bh = _calcular_bh_usuario(usuario.id, usuario)
-            if resumo_bh["saldo_disponivel_min"] >= total_minutos:
-                novo_banco_horas = BancoDeHoras(
-                    funcionario_id=usuario.id,
-                    horas=folga.horas or 0,
-                    minutos=folga.minutos or 0,
-                    total_minutos=total_minutos,
-                    data_realizacao=folga.data,
-                    motivo=folga.motivo,
-                    status="Deferida",
-                    data_criacao=datetime.datetime.utcnow(),
-                )
-                db.session.add(novo_banco_horas)
-            else:
-                flash(
-                    "O funcionário não tem horas suficientes no banco de horas para este agendamento.",
-                    "danger",
-                )
-                return redirect(url_for("deferir_folgas"))
-
-        # Atualiza status (single ou lote)
-        if lote_regs:
-            for ag in lote_regs:
-                ag.status = novo_status
-        else:
-            folga.status = novo_status
-
-        if not lote_regs and folga_principal.motivo == "BH" and novo_status == "deferido":
-            usuario.banco_horas = max(
-                0,
-                int(
-                    _calcular_bh_usuario(usuario.id, usuario)["saldo_calculado_min"]
-                ),
-            )
-
-        try:
-            db.session.commit()
-
-            # ✅ Protocolo: 1x (para o principal)
-            try:
-                gerar_protocolo_agendamento_pdf(folga_principal, usuario)
-            except Exception:
-                current_app.logger.exception(
-                    "Falha ao regenerar protocolo PDF do agendamento %s",
-                    folga_principal.id,
-                )
-                flash(
-                    "Status atualizado, mas não foi possível atualizar o protocolo em PDF.",
-                    "warning",
-                )
-
-            if novo_status == "deferido" and _agendamento_tem_declaracao_ponto(
-                folga_principal
-            ):
-                try:
-                    gerar_declaracao_ponto_pdf(folga_principal, usuario)
-                except Exception:
-                    current_app.logger.exception(
-                        "Falha ao gerar declaracao de ponto do agendamento %s",
-                        folga_principal.id,
-                    )
-                    flash(
-                        "Status deferido, mas não foi possível gerar a declaração de ponto em PDF.",
-                        "warning",
-                    )
-
-            # TRE sync (mantém como era; lote não é TRE)
-            if not lote_regs and folga.motivo == "TRE":
-                sync_tre_user(usuario.id)
-
-            try:
-                dt_ini_n = _get_dt_ini(folga_principal)
-                dt_fim_n = _get_dt_fim(folga_principal)
-                periodo_n = _fmt_periodo(dt_ini_n, dt_fim_n)
-                motivo_n = (folga_principal.motivo or "Agendamento").strip()
-                decisao_n = (
-                    "deferido" if novo_status == "deferido" else "indeferido"
-                )
-                _create_user_notification(
-                    usuario.id,
-                    f"Agendamento {decisao_n}",
-                    body=f"{motivo_n} de {periodo_n} foi {decisao_n}.",
-                    level="success" if novo_status == "deferido" else "danger",
-                    url=url_for("minhas_justificativas"),
-                    kind=f"agendamento_{decisao_n}",
-                    entity_type="agendamento",
-                    entity_id=folga_principal.id,
-                )
-            except Exception:
-                current_app.logger.exception(
-                    "Falha ao preparar notificacao de decisao do agendamento %s",
-                    getattr(folga_principal, "id", None),
-                )
-
-            # Flash (mantém padrão; se lote LM, fala “período”)
-            if lote_regs:
-                dt_ini_l = min([x.data for x in lote_regs if x.data])
-                dt_fim_l = max(
-                    [
-                        (getattr(x, "data_fim", None) or x.data)
-                        for x in lote_regs
-                        if x.data
-                    ]
-                )
-                periodo_l = _fmt_periodo(dt_ini_l, dt_fim_l)
-                flash(
-                    f"A Licença Médica de {folga_principal.funcionario.nome} ({periodo_l}) foi {novo_status} com sucesso!",
-                    "success" if novo_status == "deferido" else "danger",
-                )
-            else:
-                flash(
-                    f"A folga de {folga.funcionario.nome} foi {novo_status} com sucesso!",
-                    "success" if novo_status == "deferido" else "danger",
-                )
-
-            # =========================
-            # E-mails de notificação (PADRÃO PREMIUM)
-            # ✅ LOTE LM: 1 e-mail (usa folga_principal + período do lote)
-            # =========================
-            def _escape(s):
-                if s is None:
-                    return ""
-                return (
-                    str(s)
-                    .replace("&", "&amp;")
-                    .replace("<", "&lt;")
-                    .replace(">", "&gt;")
-                    .replace('"', "&quot;")
-                    .replace("'", "&#39;")
-                )
-
-            def _format_tempo_bh(h, m):
-                h = int(h or 0)
-                m = int(m or 0)
-                parts = []
-                if h > 0:
-                    parts.append(f"{h}h")
-                if m > 0:
-                    parts.append(f"{m}min")
-                return " ".join(parts) if parts else "0min"
-
-            def build_email_html(
-                title, greeting_name, lead, paragraphs, summary_rows, note_lines=None
-            ):
-                greeting_name = _escape(greeting_name)
-                title = _escape(title)
-                note_lines = note_lines or []
-
-                p_html = ""
-                for p in paragraphs:
-                    if p:
-                        p_html += f'<p style="margin:0 0 12px 0;">{p}</p>'
-
-                rows_html = ""
-                for k, v in summary_rows:
-                    if v is None or v == "":
-                        continue
-                    rows_html += f"""
-                      <tr>
-                        <td style="padding:10px 12px;border-top:1px solid #EAEAEA;color:#555;font-weight:600;white-space:nowrap;">
-                          {_escape(k)}
-                        </td>
-                        <td style="padding:10px 12px;border-top:1px solid #EAEAEA;color:#222;">
-                          {v}
-                        </td>
-                      </tr>
-                    """
-
-                notes_html = ""
-                if note_lines:
-                    li = "".join(
-                        [
-                            f"<li style='margin:0 0 6px 0;'>{x}</li>"
-                            for x in note_lines
-                            if x
-                        ]
-                    )
-                    notes_html = f"""
-                      <div style="margin-top:14px;padding:12px 12px;border:1px dashed #D7D7D7;border-radius:10px;background:#FAFAFA;">
-                        <div style="font-weight:700;color:#333;margin-bottom:8px;">Observações</div>
-                        <ul style="margin:0 0 0 18px;padding:0;color:#444;">
-                          {li}
-                        </ul>
-                      </div>
-                    """
-
-                return f"""
-                <html>
-                  <body style="margin:0;padding:0;background:#F4F6F8;">
-                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#F4F6F8;padding:24px 0;">
-                      <tr>
-                        <td align="center" style="padding:0 12px;">
-                          <table role="presentation" width="640" cellspacing="0" cellpadding="0" style="width:100%;max-width:640px;background:#FFFFFF;border-radius:14px;overflow:hidden;border:1px solid #E6E6E6;">
-                            <tr>
-                              <td style="padding:18px 20px;background:#0F172A;color:#FFFFFF;">
-                                <div style="font-size:14px;opacity:.9;">E.M José Padin Mouta</div>
-                                <div style="font-size:20px;font-weight:800;margin-top:6px;letter-spacing:0.2px;">{title}</div>
-                              </td>
-                            </tr>
-
-                            <tr>
-                              <td style="padding:20px 20px 6px 20px;color:#111827;font-family:Arial,sans-serif;line-height:1.6;">
-                                <p style="margin:0 0 12px 0;">Prezado(a) Senhor(a) <strong>{greeting_name}</strong>,</p>
-                                <p style="margin:0 0 14px 0;color:#111827;">
-                                  {lead}
-                                </p>
-
-                                {p_html}
-
-                                <div style="margin:16px 0 10px 0;font-weight:800;color:#111827;">Resumo</div>
-
-                                <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border:1px solid #EAEAEA;border-radius:12px;overflow:hidden;">
-                                  {rows_html}
-                                </table>
-
-                                {notes_html}
-
-                                <div style="margin-top:18px;border-top:1px solid #EEEEEE;padding-top:14px;color:#374151;">
-                                  <p style="margin:0 0 4px 0;">Atenciosamente,</p>
-                                  <p style="margin:0;font-weight:700;">Nilson Cruz</p>
-                                  <p style="margin:0;">Secretário da Unidade Escolar</p>
-                                  <p style="margin:0;">3496-5321</p>
-                                  <p style="margin:0;">E.M José Padin Mouta</p>
-                                </div>
-                              </td>
-                            </tr>
-
-                            <tr>
-                              <td style="padding:12px 20px;background:#FAFAFA;color:#6B7280;font-size:12px;font-family:Arial,sans-serif;">
-                                Mensagem automática do sistema para fins administrativos.
-                              </td>
-                            </tr>
-                          </table>
-                        </td>
-                      </tr>
-                    </table>
-                  </body>
-                </html>
-                """
-
-            def build_email_text(
-                subject_title,
-                greeting_name,
-                lead,
-                paragraphs,
-                summary_rows,
-                note_lines=None,
-            ):
-                note_lines = note_lines or []
-                lines = []
-                lines.append(f"E.M José Padin Mouta – {subject_title}")
-                lines.append("")
-                lines.append(f"Prezado(a) Senhor(a) {greeting_name},")
-                lines.append("")
-                lines.append(lead)
-                lines.append("")
-                for p in paragraphs:
-                    if p:
-                        txt = (
-                            p.replace("<strong>", "")
-                            .replace("</strong>", "")
-                            .replace("<u>", "")
-                            .replace("</u>", "")
-                        )
-                        lines.append(txt)
-                        lines.append("")
-                lines.append("Resumo:")
-                for k, v in summary_rows:
-                    if v is None or v == "":
-                        continue
-                    vv = (
-                        str(v)
-                        .replace("<strong>", "")
-                        .replace("</strong>", "")
-                        .replace("<span", "")
-                        .replace("</span>", "")
-                    )
-                    lines.append(f"- {k}: {vv}")
-                if note_lines:
-                    lines.append("")
-                    lines.append("Observações:")
-                    for n in note_lines:
-                        if n:
-                            lines.append(f"- {n}")
-                lines.append("")
-                lines.append("Atenciosamente,")
-                lines.append("Nilson Cruz")
-                lines.append("Secretário da Unidade Escolar")
-                lines.append("3496-5321")
-                lines.append("E.M José Padin Mouta")
-                return "\n".join(lines)
-
-            # Mapeamento amigável
-            descricao_motivo = {
-                "AB": "Abonada (AB)",
-                "BH": "Banco de Horas (BH)",
-                "DS": "Doação de Sangue (DS)",
-                "TRE": "TRE",
-                "LM": "Licença Médica (LM)",
-                "FS": "Falta Simples (FS)",
-                "DL": "Dispensa Legal (DL)",
-            }.get(folga_principal.motivo, "Agendamento")
-
-            # Período (single ou lote)
-            if lote_regs:
-                dt_ini = min([x.data for x in lote_regs if x.data])
-                dt_fim = max(
-                    [
-                        (getattr(x, "data_fim", None) or x.data)
-                        for x in lote_regs
-                        if x.data
-                    ]
-                )
-            else:
-                dt_ini = _get_dt_ini(folga_principal)
-                dt_fim = _get_dt_fim(folga_principal)
-
-            periodo_str = _fmt_periodo(dt_ini, dt_fim)
-
-            tempo_bh = _format_tempo_bh(folga_principal.horas, folga_principal.minutos)
-            data_ref_str = (
-                folga_principal.data_referencia.strftime("%d/%m/%Y")
-                if getattr(folga_principal, "data_referencia", None)
-                else None
-            )
-            nome_substituto = getattr(folga_principal, "nome_substituto", None)
-            cargo_usuario = getattr(usuario, "cargo", None) or "—"
-            decisao = "DEFERIDO" if novo_status == "deferido" else "INDEFERIDO"
-
-            badge_decisao = (
-                "<span style='font-weight:800;color:#16A34A;'>DEFERIDO</span>"
-                if novo_status == "deferido"
-                else "<span style='font-weight:800;color:#DC2626;'>INDEFERIDO</span>"
-            )
-
-            resumo = [
-                ("Protocolo", f"<strong>#{_escape(folga_principal.id)}</strong>"),
-                ("Servidor(a)", f"<strong>{_escape(usuario.nome)}</strong>"),
-                ("Cargo", _escape(cargo_usuario)),
-                ("Motivo", f"<strong>{_escape(descricao_motivo)}</strong>"),
-                ("Período", f"<strong>{_escape(periodo_str)}</strong>"),
-                ("Decisão", badge_decisao),
-            ]
-
-            if folga_principal.motivo == "BH":
-                resumo.append(("Tempo (BH)", f"<strong>{_escape(tempo_bh)}</strong>"))
-                if data_ref_str:
-                    resumo.append(("Data de referência", _escape(data_ref_str)))
-
-            if nome_substituto:
-                resumo.append(("Substituição", "Sim"))
-                resumo.append(
-                    ("Substituto", f"<strong>{_escape(nome_substituto)}</strong>")
-                )
-            else:
-                resumo.append(("Substituição", "Não"))
-
-            notes = []
-            motivo_comunicacao = folga_principal.motivo in ("LM", "DL", "DS", "FS")
-
-            if novo_status == "deferido":
-                if folga_principal.motivo == "LM":
-                    assunto = "E.M José Padin Mouta – Ciência de Licença Médica (LM) registrada"
-                    title = "Ciência administrativa – Licença Médica (LM)"
-                    lead = (
-                        f"A direção <strong>tomou ciência</strong> da sua comunicação de "
-                        f"<strong>Licença Médica (LM)</strong> para o período <strong>{_escape(periodo_str)}</strong>."
-                    )
-                    paragraphs = [
-                        "Este retorno é <strong>administrativo</strong>, para organização interna (cobertura/substituição).",
-                        "<strong>Importante:</strong> concessão/homologação/indeferimento de LM é responsabilidade da <strong>Prefeitura/órgão central</strong>. "
-                        "A escola <strong>não defere nem indefere</strong> Licença Médica.",
-                        "No sistema, o status <strong style='color:#16A34A;'>DEFERIDO</strong> indica apenas <strong>ciência administrativa</strong>.",
-                    ]
-                else:
-                    assunto = (
-                        "E.M José Padin Mouta – Solicitação deferida"
-                        if not motivo_comunicacao
-                        else "E.M José Padin Mouta – Ciência registrada"
-                    )
-                    title = (
-                        "Solicitação deferida"
-                        if not motivo_comunicacao
-                        else "Ciência administrativa"
-                    )
-                    lead = (
-                        f"Sua solicitação de <strong>{_escape(descricao_motivo)}</strong> "
-                        f"para o período <strong>{_escape(periodo_str)}</strong> foi <strong style='color:#16A34A;'>DEFERIDA</strong>."
-                    )
-                    paragraphs = [
-                        "Caso precise de ajustes, procure a secretaria da unidade."
-                    ]
-
-                if nome_substituto:
-                    notes.append(
-                        f"Substituição registrada: <strong>{_escape(nome_substituto)}</strong>."
-                    )
-
-            else:
-                if motivo_comunicacao:
-                    assunto = (
-                        "E.M José Padin Mouta – Atualização de registro (indeferido)"
-                    )
-                    title = "Atualização de registro – Indeferido"
-                    lead = (
-                        f"Seu registro de <strong>{_escape(descricao_motivo)}</strong> para o período "
-                        f"<strong>{_escape(periodo_str)}</strong> foi marcado como <strong style='color:#DC2626;'>INDEFERIDO</strong> no sistema."
-                    )
-                    paragraphs = [
-                        "Este retorno é administrativo. Se houver necessidade de correção/reenvio de informação, "
-                        "favor entrar em contato com a secretaria da unidade.",
-                    ]
-                    if folga_principal.motivo == "LM":
-                        notes.append(
-                            "Licença Médica: concessão/homologação é responsabilidade do órgão central. A escola não concede LM."
-                        )
-                    if folga_principal.motivo in ("DL", "DS", "FS"):
-                        notes.append(
-                            "Quando aplicável, o status no sistema é apenas sinalização/organização interna."
-                        )
-                else:
-                    assunto = "E.M José Padin Mouta – Solicitação indeferida"
-                    title = "Solicitação indeferida"
-                    lead = (
-                        f"Sua solicitação de <strong>{_escape(descricao_motivo)}</strong> para o período "
-                        f"<strong>{_escape(periodo_str)}</strong> foi <strong style='color:#DC2626;'>INDEFERIDA</strong>."
-                    )
-                    paragraphs = [
-                        "Para esclarecimentos, procure a direção/secretaria da unidade."
-                    ]
-
-            mensagem_html = build_email_html(
-                title=title,
-                greeting_name=usuario.nome,
-                lead=lead,
-                paragraphs=paragraphs,
-                summary_rows=resumo,
-                note_lines=notes,
-            )
-
-            mensagem_texto = build_email_text(
-                subject_title=title,
-                greeting_name=usuario.nome,
-                lead=f"Atualização do seu registro: {descricao_motivo} – {periodo_str} – {decisao}.",
-                paragraphs=[
-                    "Este e-mail é uma notificação automática do sistema.",
-                    (
-                        "LM/DL/DS/FS: o fluxo no sistema é administrativo (ciência/sinalização)."
-                        if motivo_comunicacao
-                        else "Solicitações: o status indica decisão administrativa no sistema."
-                    ),
-                ],
-                summary_rows=[
-                    ("Protocolo", f"#{folga_principal.id}"),
-                    ("Motivo", descricao_motivo),
-                    ("Período", periodo_str),
-                    ("Decisão", decisao),
-                    ("Tempo (BH)", tempo_bh if folga_principal.motivo == "BH" else ""),
-                    (
-                        "Data de referência",
-                        data_ref_str if folga_principal.motivo == "BH" else "",
-                    ),
-                    ("Substituição", "Sim" if nome_substituto else "Não"),
-                    ("Substituto", nome_substituto or ""),
-                ],
-                note_lines=[
-                    (
-                        "Licença Médica: concessão/homologação é responsabilidade do órgão central."
-                        if folga_principal.motivo == "LM"
-                        else None
-                    ),
-                ],
-            )
-
-            try:
-                enviar_email(usuario.email, assunto, mensagem_html, mensagem_texto)
-            except Exception:
-                current_app.logger.exception(
-                    "Falha ao enviar e-mail de decisão do agendamento %s",
-                    folga_principal.id,
-                )
-                flash(
-                    "Status atualizado, mas não foi possível enviar o e-mail de notificação neste momento.",
-                    "warning",
-                )
-
-            # =========================
-            # BOTBOT/WhatsApp para decisão de agendamento
-            # =========================
-            try:
-                if novo_status == "deferido":
-                    titulo_botbot = "✅ *Solicitação deferida*"
-                    texto_principal = "Sua solicitação foi analisada e *deferida* pela administração da unidade."
-                    status_emoji = "✅"
-                    orientacao_final = "A informação já consta no Portal do Servidor."
-                else:
-                    titulo_botbot = "❌ *Solicitação indeferida*"
-                    texto_principal = "Sua solicitação foi analisada e, no momento, foi *indeferida* pela administração da unidade."
-                    status_emoji = "❌"
-                    orientacao_final = (
-                        "Para mais informações, consulte a administração da unidade."
-                    )
-
-                mensagem_botbot = (
-                    f"{titulo_botbot}\n\n"
-                    f"Olá, {usuario.nome}.\n\n"
-                    f"{texto_principal}\n\n"
-                    f"📌 *Tipo:* {descricao_motivo}\n"
-                    f"📅 *Data/Período:* {periodo_str}\n"
-                    f"{status_emoji} *Status:* {decisao}\n"
-                    f"🧾 *Protocolo:* #{folga_principal.id}\n"
-                )
-
-                if folga_principal.motivo == "BH":
-                    mensagem_botbot += f"⏱️ *Tempo utilizado:* {tempo_bh}\n"
-                    if data_ref_str:
-                        mensagem_botbot += f"📆 *Data de referência:* {data_ref_str}\n"
-
-                if nome_substituto:
-                    mensagem_botbot += f"👥 *Substituto:* {nome_substituto}\n"
-
-                if folga_principal.motivo == "LM":
-                    mensagem_botbot += (
-                        "\nℹ️ *Observação:* a escola registra ciência administrativa da Licença Médica. "
-                        "A concessão/homologação depende do órgão central.\n"
-                    )
-
-                mensagem_botbot += (
-                    f"\n{orientacao_final}\n\n"
-                    f"_Mensagem automática da E.M. José Padin Mouta._"
-                )
-
-                enviar_botbot_texto(usuario, mensagem_botbot)
-
-            except Exception:
-                current_app.logger.exception(
-                    "Falha ao preparar/enviar BotBot da decisão do agendamento %s",
-                    folga_principal.id,
-                )
-
-        except Exception as e:
+        grupos, indisponiveis = _carregar_selecao_folgas(ids)
+        if not grupos:
             db.session.rollback()
-            flash(f"Erro ao atualizar folga: {str(e)}", "danger")
+            flash("As solicitações selecionadas já foram analisadas ou foram removidas.", "info")
+            return voltar()
 
-        folgas = buscar_folgas()
-        avisos = gerar_avisos(folgas)
+        if status == "deferido":
+            avisos = _dados_conflitos_folgas(grupos)
+            if avisos or em_lote:
+                resumo = _resumo_revisao_folgas(grupos, avisos, ids)
+                serializer = URLSafeTimedSerializer(app.secret_key, salt="folgas-confirmacao-v1")
+                token_enviado = request.form.get("confirmacao", "")
+                try:
+                    confirmado = serializer.loads(token_enviado, max_age=1800) == resumo
+                except BadSignature:
+                    confirmado = False
+                if not confirmado:
+                    revisao = {
+                        "ids": ids,
+                        "em_lote": em_lote,
+                        "total": len(grupos),
+                        "indisponiveis": indisponiveis,
+                        "avisos": avisos,
+                        "token": serializer.dumps(resumo),
+                        "atualizada": bool(token_enviado),
+                    }
+                    db.session.rollback()
+                    if quer_json:
+                        return jsonify(revisao=render_template(
+                            "_revisao_deferimento_folgas.html",
+                            revisao=revisao,
+                            formatar_datahora_brasil=formatar_datahora_brasil,
+                        ))
+                    return renderizar(revisao=revisao, selecionadas=ids)
 
-    return _render_deferir_folgas(folgas, avisos)
+        for grupo in grupos:
+            folga = grupo[0]
+            periodo = _formatar_periodo_folga(*_periodo_solicitacao_folga(grupo))
+            if not _registrar_decisao_folga(grupo, status):
+                sem_saldo.append(f"{folga.funcionario.nome} ({periodo})")
+                continue
+            decididas.append((folga, folga.funcionario, periodo))
+            if folga.motivo == "TRE":
+                tre_usuarios.add(folga.funcionario_id)
+
+        for usuario_id in tre_usuarios:
+            sync_tre_user(usuario_id, commit=False)
+        db.session.commit()
+    except SQLAlchemyError:
+        db.session.rollback()
+        current_app.logger.exception("Erro ao registrar decisao de folgas.")
+        flash("Não foi possível registrar as decisões. Tente novamente.", "danger")
+        return voltar()
+
+    if decididas:
+        total = len(decididas)
+        if status == "indeferido":
+            flash("Solicitação indeferida.", "success")
+        elif total == 1:
+            flash("1 solicitação deferida.", "success")
+        else:
+            flash(f"{total} solicitações deferidas.", "success")
+    if indisponiveis:
+        flash(f"{indisponiveis} solicitação(ões) já analisada(s) ou indisponível(is).", "info")
+    if sem_saldo:
+        nomes = ", ".join(sem_saldo[:3])
+        restante = f" e mais {len(sem_saldo) - 3}" if len(sem_saldo) > 3 else ""
+        flash(f"Saldo de BH insuficiente. Permanecem pendentes: {nomes}{restante}.", "warning")
+
+    # Os avisos e os arquivos sao produzidos depois de gravar as decisoes.
+    falhas = 0
+    for folga, usuario, periodo in decididas:
+        try:
+            if not _comunicar_decisao_folga(folga, usuario, status, periodo):
+                falhas += 1
+        except Exception:
+            db.session.rollback()
+            current_app.logger.exception("Falha ao comunicar decisao da folga %s", folga.id)
+            falhas += 1
+    if falhas:
+        flash(
+            f"Decisão salva. Não foi possível concluir o PDF ou o aviso de {falhas} solicitação(ões).",
+            "warning",
+        )
+    return voltar()
 
 
 # ===========================================
@@ -9583,7 +9631,7 @@ def _protocolo_agendamento_abs_path(agendamento_id: int) -> str:
 # - clamp para não ficar total negativo
 # - tre_usufruidas: conta agendamentos deferidos de TRE por motivo OU tipo_folga
 # ------------------------------------------
-def sync_tre_user(usuario_id: int):
+def sync_tre_user(usuario_id: int, *, commit=True):
     usuario = User.query.get(usuario_id)
     if not usuario:
         return 0, 0, 0
@@ -9635,7 +9683,8 @@ def sync_tre_user(usuario_id: int):
 
     usuario.tre_total = tre_total
     usuario.tre_usufruidas = tre_usufruidas
-    db.session.commit()
+    if commit:
+        db.session.commit()
 
     return usuario.tre_total, usuario.tre_usufruidas, tre_restantes
 
@@ -11775,7 +11824,6 @@ def debug_uploads():
 # ADMIN - HORÁRIOS DE TRABALHO
 # ===========================================
 import datetime
-from collections import defaultdict
 
 from sqlalchemy import asc, desc
 

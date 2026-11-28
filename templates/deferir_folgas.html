@@ -2,11 +2,6 @@
 
 {% block title %}Deferir Folgas - E.M José Padin Mouta{% endblock %}
 
-{% block head %}
-<script src="https://cdnjs.cloudflare.com/ajax/libs/jquery/3.6.0/jquery.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/jquery.inputmask/5.0.8/jquery.inputmask.min.js"></script>
-{% endblock %}
-
 {% block styles %}
   <style>
     :root {
@@ -245,46 +240,6 @@
       margin: 0 0 14px;
     }
 
-    .hint-pill{
-      display:inline-flex;
-      align-items:center;
-      gap:8px;
-      padding:8px 10px;
-      border-radius:14px;
-      border:1px solid rgba(13,110,253,.18);
-      background:linear-gradient(180deg,#fbfdff,#f5f9ff);
-      color:#0f172a;
-      font-size:.82rem;
-      font-weight:700;
-      margin: 10px 0 0;
-    }
-
-    .hint-pill i{ color: var(--primary); }
-
-    .conflito-alert {
-      margin: 0 auto 18px;
-      padding: 14px 16px;
-      border-radius: 14px;
-      max-width: 1160px;
-      background: linear-gradient(135deg, #fff7ed, #fffbeb);
-      border: 1px solid #fed7aa;
-      color: #7c2d12;
-      font-size: 0.9rem;
-      box-shadow: 0 10px 24px rgba(15,23,42,0.12);
-      overflow-x: auto;
-    }
-
-    .conflito-titulo {
-      font-size: 0.98rem;
-      font-weight: 700;
-      margin: 0 0 10px;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-
-    .conflito-titulo i { color: #f97316; font-size: 1.1rem; }
-
     .flash-messages { margin: 0 auto 16px; max-width: 1160px; }
 
     .flash {
@@ -376,6 +331,27 @@
       font-size: 0.85rem;
     }
 
+    .pedido-servidor {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      margin: 0;
+      cursor: pointer;
+    }
+
+    .pedido-checkbox {
+      width: 19px;
+      height: 19px;
+      margin: 0;
+      flex: none;
+      accent-color: #1d4ed8;
+      cursor: pointer;
+    }
+
+    .table-container tr:has([data-selecionar-folga]:checked) {
+      background: #edf4ff;
+    }
+
     tbody tr:nth-child(even) { background-color: #f9fafb; }
     tbody tr:hover { background-color: #eef2ff; }
 
@@ -394,6 +370,60 @@
       white-space: nowrap;
       border: 1px solid transparent;
       line-height: 1;
+    }
+
+    .lote-toolbar {
+      display: flex;
+      flex-direction: row;
+      flex-wrap: wrap;
+      justify-content: flex-start;
+      align-items: center;
+      gap: 10px 16px;
+      margin: 12px 0 0;
+      padding: 9px 12px;
+      border: 1px solid #dbe3ef;
+      border-radius: 8px;
+      background: #f8fafc;
+    }
+
+    .lote-toolbar label { min-height: 36px; font-size: .85rem; font-weight: 700; }
+
+    .lote-status {
+      margin-left: auto;
+      color: #475569;
+      font-size: .82rem;
+      font-weight: 700;
+    }
+
+    .lote-status:empty { display: none; }
+
+    .decision-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      min-height: 40px;
+      padding: 9px 13px;
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      font: inherit;
+      font-size: .85rem;
+      font-weight: 800;
+      text-align: center;
+      text-decoration: none;
+      color: #1e293b;
+      background: #fff;
+      cursor: pointer;
+    }
+
+    .decision-btn:hover { background: #f1f5f9; }
+    .decision-btn--primary { background: #166534; border-color: #166534; color: #fff; }
+    .decision-btn--primary:hover { background: #14532d; }
+    .decision-btn:disabled, .form-acoes .button:disabled { opacity: .6; cursor: wait; }
+    .lote-toolbar .decision-btn:disabled { cursor: default; }
+    .decision-btn:focus-visible, .pedido-checkbox:focus-visible, .form-acoes .button:focus-visible {
+      outline: 3px solid #2563eb;
+      outline-offset: 2px;
     }
 
     .status-em-espera {
@@ -571,108 +601,60 @@
 
     .no-data i { color: var(--primary); }
 
-    .premium-alert,
-    .card.premium-alert {
-      border-radius: 14px;
-      overflow: hidden;
+    .deferir-dialog {
+      position: fixed;
+      inset: 0;
+      width: min(660px, calc(100% - 24px));
+      max-width: calc(100% - 24px);
+      max-height: calc(100vh - 24px);
+      max-height: calc(100dvh - 24px);
+      margin: auto;
+      padding: 0;
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      color: var(--text-main);
       background: #fff;
-      border: 1px solid #f3d19c;
-      box-shadow: 0 8px 20px rgba(15,23,42,.08);
-      margin-bottom: 12px;
+      box-shadow: 0 20px 56px rgba(15, 23, 42, .24);
+      overflow: auto;
+      overscroll-behavior: contain;
     }
 
-    .card.shadow-sm { box-shadow: 0 8px 20px rgba(15,23,42,.08); }
-    .border-0 { border: 0 !important; }
-    .mb-3 { margin-bottom: 1rem !important; }
-    .p-0 { padding: 0 !important; }
-
-    .table-responsive {
-      width: 100%;
-      overflow-x: auto;
-      -webkit-overflow-scrolling: touch;
-    }
-
-    .table {
-      width: 100%;
-      border-collapse: collapse;
-      min-width: 620px;
-      margin: 0;
+    .deferir-dialog::backdrop { background: rgba(15, 23, 42, .52); }
+    .deferir-review-fallback { max-width: 660px; margin: 0 auto 18px; border: 1px solid #cbd5e1; border-radius: 8px; }
+    .deferir-revisao { background: #fff; }
+    .revisao-topo, .revisao-corpo, .revisao-acoes { padding: 16px 18px; }
+    .revisao-topo { border-bottom: 1px solid #e2e8f0; }
+    .revisao-topo h2 { margin: 0; color: #0f172a; font-size: 1.12rem; text-align: left; }
+    .revisao-topo p, .revisao-corpo p { margin: 6px 0 0; color: #475569; font-size: .86rem; line-height: 1.5; }
+    .revisao-corpo { display: grid; gap: 14px; }
+    .revisao-corpo:empty { display: none; }
+    .revisao-corpo p.revisao-aviso { margin: 0; padding: 8px 10px; border-left: 3px solid #b45309; background: #fffbeb; color: #78350f; }
+    .revisao-grupo { padding: 0; min-width: 0; }
+    .revisao-grupo + .revisao-grupo { border-top: 1px solid #cbd5e1; padding-top: 12px; }
+    .revisao-grupo h3 { margin: 0; color: #0f172a; font-size: .96rem; text-align: left; }
+    .revisao-grupo p { margin-top: 3px; font-size: .8rem; }
+    .conflitos-lista { list-style: none; padding: 0; margin: 9px 0 0; border-top: 1px solid #e2e8f0; }
+    .conflito-item { display: grid; gap: 4px; padding: 9px 0; border-bottom: 1px solid #e2e8f0; }
+    .conflito-item-topo { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; justify-content: space-between; }
+    .conflito-item strong { color: #0f172a; font-size: .87rem; }
+    .conflito-item small { color: #475569; font-size: .78rem; line-height: 1.4; }
+    .conflito-item small strong { font-size: inherit; color: #78350f; }
+    .revisao-acoes {
+      position: sticky;
+      bottom: 0;
+      display: flex;
+      flex-direction: row;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      gap: 8px;
       background: #fff;
+      border-top: 1px solid #e2e8f0;
     }
-
-    .table th,
-    .table td {
-      padding: 10px 12px;
-      border-bottom: 1px solid #eceff3;
-      font-size: 0.84rem;
-      vertical-align: middle;
-    }
-
-    .table thead th,
-    .table .table-light th {
-      background: linear-gradient(180deg, #fff8e8, #fff3d6);
-      color: #7c2d12;
-      font-weight: 800;
-      text-transform: uppercase;
-      letter-spacing: .04em;
-      white-space: nowrap;
-      text-align: left;
-    }
-
-    .table-striped tbody tr:nth-child(even) {
-      background: #fffdfa;
-    }
-
-    .align-middle td,
-    .align-middle th {
-      vertical-align: middle;
-    }
-
-    .status-dot {
-      width: 9px;
-      height: 9px;
-      border-radius: 50%;
-      display: inline-block;
-      margin-right: 8px;
-      vertical-align: middle;
-      box-shadow: 0 0 0 3px rgba(0,0,0,.04);
-    }
-
-    .dot-warning { background: #f59e0b; }
-    .dot-success { background: #16a34a; }
-
-    .badge {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      min-width: 98px;
-      padding: 6px 10px;
-      border-radius: 999px;
-      font-size: .76rem;
-      font-weight: 800;
-      line-height: 1;
-      letter-spacing: .02em;
-      white-space: nowrap;
-      border: 1px solid transparent;
-    }
-
-    .bg-warning {
-      background: linear-gradient(180deg, #fff7dc, #ffefb3) !important;
-      color: #9a3412 !important;
-      border-color: #f4cf63 !important;
-    }
-
-    .bg-success {
-      background: linear-gradient(180deg, #effdf4, #dcfce7) !important;
-      color: #166534 !important;
-      border-color: #bbf7d0 !important;
-    }
-
-    .text-dark {
-      color: inherit !important;
-    }
+    .revisao-erro { margin: 0 0 12px; }
+    .lote-toolbar [hidden] { display: none; }
 
     footer {
+      position: static;
       background: linear-gradient(to right, #222, #444);
       color: #ddd;
       text-align: center;
@@ -690,28 +672,50 @@
       font-weight: 300;
     }
 
-    @media (max-width: 980px) {
-      .table-container {
-        overflow-x: auto;
+    @media (max-width: 920px) {
+      .table-container { border-radius: 8px; box-shadow: none; }
+      .table-container table, .table-container tbody { display: block; min-width: 0; }
+      .table-container colgroup { display: none; }
+      .table-container thead {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
       }
-
-      .table-container table {
-        min-width: 980px;
-        table-layout: auto;
+      .table-container tbody tr {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px 12px;
+        padding: 10px 12px;
+        border-bottom: 1px solid #e2e8f0;
       }
-
-      .table-container col {
-        width: auto !important;
+      .table-container tbody tr:last-child { border-bottom: 0; }
+      .table-container td { display: block; border: 0; padding: 0; text-align: left; }
+      .table-container td[data-label]::before {
+        content: attr(data-label);
+        display: block;
+        margin-bottom: 4px;
+        color: #475569;
+        font-size: .73rem;
+        font-weight: 700;
       }
+      .table-container .cell-funcionario, .table-container .cell-acoes { grid-column: 1 / -1; }
+      .table-container .period-range { align-items: flex-start; }
+      .table-container .form-acoes .button { min-height: 40px; font-size: .82rem; }
     }
 
-    @media (max-width: 640px) {
-      .table-container table { min-width: 980px; }
-      th, td { padding: 8px 6px; }
-      .button { font-size: 0.72rem; }
-      .requested-card { max-width: 100px; }
-      .status-pill { font-size: 0.7rem; }
-      .hint-pill { width: 100%; justify-content: flex-start; }
+    @media (max-width: 520px) {
+      .content-card { padding: 12px 11px; }
+      .lote-toolbar .decision-btn { width: 100%; }
+      .revisao-topo, .revisao-corpo, .revisao-acoes { padding: 12px; }
+      .revisao-acoes .decision-btn { flex: 1 1 auto; }
+    }
+
+    @media (max-width: 380px) {
+      .header-bottom { gap: 8px; }
+      .header-bottom > span:first-child { min-width: 0; white-space: normal; letter-spacing: 0; }
+      .header-bottom .btn-home-mobile { flex-shrink: 0; }
     }
     </style>
 {% endblock %}
@@ -728,23 +732,16 @@
         <div class="page-header-content">
           <p class="page-header-title">Deferir Folgas</p>
           <p class="page-header-subtitle">
-            Folgas pendentes organizadas por cargo, com exibição de período e data/hora da solicitação.
+            Solicitações por cargo, em ordem de chegada.
           </p>
         </div>
       </div>
 
-      {% if avisos %}
-        <section class="conflito-alert">
-          <h3 class="conflito-titulo">
-            <i class="fas fa-exclamation-triangle"></i>
-            Conflitos de Folgas Detectados
-          </h3>
-          <div class="conflito-table-wrapper">
-            {% for aviso in avisos %}
-              {{ aviso|safe }}
-            {% endfor %}
-          </div>
-        </section>
+      <dialog class="deferir-dialog" id="deferir-dialog" aria-labelledby="revisao-folgas-titulo"></dialog>
+      {% if revisao %}
+        <div class="deferir-review-fallback" id="deferir-review-fallback">
+          {% include "_revisao_deferimento_folgas.html" %}
+        </div>
       {% endif %}
 
       {% with messages = get_flashed_messages(with_categories=true) %}
@@ -773,25 +770,29 @@
           <i class="fas fa-clipboard-list"></i>
           Solicitações pendentes
         </h2>
-        <p class="content-subtitle">
-          Clique em <strong>Deferir</strong> ou <strong>Indeferir</strong> para registrar a decisão no sistema.
-        </p>
-
-        <div class="hint-pill" aria-label="Ajuda">
-          <i class="fas fa-circle-info"></i>
-          <span>
-            Se o registro tiver <strong>Data fim</strong>, a decisão vale para <strong>todo o período</strong>.
-          </span>
-        </div>
 
         {% if folgas_por_cargo %}
+          {% if administrador %}
+            <form class="lote-toolbar" method="POST" id="deferir-lote" data-deferir-form data-submit-guard="off">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <input type="hidden" name="em_lote" value="1">
+              <label class="pedido-servidor" id="marcar-todas-label" hidden>
+                <input type="checkbox" class="pedido-checkbox" id="marcar-todas">
+                Marcar todas
+              </label>
+              <span class="lote-status" id="folgas-selecionadas" aria-live="polite"></span>
+              <button type="submit" name="status" value="deferido" class="decision-btn decision-btn--primary">
+                <i class="fas fa-check-double" aria-hidden="true"></i> Deferir selecionadas
+              </button>
+            </form>
+          {% endif %}
           {% for cargo, lista_folgas in folgas_por_cargo.items() %}
             <div class="cargo-block">
               <h3 class="cargo-header">{{ cargo or 'Sem Cargo Definido' }}</h3>
 
               <div class="table-card">
                 <div class="table-container">
-                  <table>
+                  <table aria-label="Solicitações de {{ cargo }}" role="table">
                     <colgroup>
                       <col class="col-funcionario">
                       <col class="col-motivo">
@@ -799,7 +800,7 @@
                       <col class="col-periodo">
                       <col class="col-solicitado">
                       <col class="col-referencia">
-                      <col class="col-acao">
+                      {% if administrador %}<col class="col-acao">{% endif %}
                     </colgroup>
 
                     <thead>
@@ -810,7 +811,7 @@
                         <th>Período</th>
                         <th>Solicitado em</th>
                         <th>Data de referência</th>
-                        <th>Ação</th>
+                        {% if administrador %}<th>Ação</th>{% endif %}
                       </tr>
                     </thead>
 
@@ -823,9 +824,21 @@
                         {% set solicitado_dt = folga.solicitado_em if folga.solicitado_em is defined and folga.solicitado_em else None %}
 
                         <tr>
-                          <td class="cell-funcionario">{{ folga.funcionario.nome }}</td>
+                          <td class="cell-funcionario">
+                            {% if administrador %}
+                              <label class="pedido-servidor">
+                                <input type="checkbox" class="pedido-checkbox" form="deferir-lote" name="folga_ids"
+                                       value="{{ folga.id }}" data-selecionar-folga
+                                       {% if folga.id in selecionadas %}checked{% endif %}
+                                       aria-label="Selecionar {{ folga.funcionario.nome }} em {{ dt_ini.strftime('%d/%m/%Y') }}">
+                                <span>{{ folga.funcionario.nome }}</span>
+                              </label>
+                            {% else %}
+                              {{ folga.funcionario.nome }}
+                            {% endif %}
+                          </td>
 
-                          <td>
+                          <td data-label="Motivo">
                             {% if has_range %}
                               <span class="period-pill" title="Registro por período">
                                 <i class="fas fa-calendar-days"></i> {{ folga.motivo }}
@@ -835,7 +848,7 @@
                             {% endif %}
                           </td>
 
-                          <td>
+                          <td data-label="Status">
                             {% if status_norm == 'em_espera' %}
                               <span class="status-pill status-em-espera">
                                 <i class="fas fa-hourglass-half"></i> Em espera
@@ -859,7 +872,7 @@
                             {% endif %}
                           </td>
 
-                          <td>
+                          <td data-label="Período">
                             {% if has_range %}
                               {% set dias = (dt_fim - dt_ini).days + 1 %}
                               <div class="period-range">
@@ -871,7 +884,7 @@
                             {% endif %}
                           </td>
 
-                          <td>
+                          <td data-label="Solicitado em">
                             {% if solicitado_dt and formatar_datahora_brasil is defined %}
                               <div class="requested-card">
                                 <span class="requested-date">{{ formatar_datahora_brasil(solicitado_dt, "%d/%m/%Y") }}</span>
@@ -882,7 +895,7 @@
                             {% endif %}
                           </td>
 
-                          <td>
+                          <td data-label="Data de referência">
                             {% if folga.motivo == 'BH' and folga.data_referencia %}
                               {{ folga.data_referencia.strftime('%d/%m/%Y') }}
                             {% else %}
@@ -890,8 +903,9 @@
                             {% endif %}
                           </td>
 
-                          <td>
-                            <form method="POST" class="form-acoes" action="">
+                          {% if administrador %}
+                          <td class="cell-acoes">
+                            <form method="POST" class="form-acoes" data-deferir-form data-submit-guard="off">
                               <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                               <input type="hidden" name="folga_id" value="{{ folga.id }}" />
                               <div class="buttons">
@@ -904,6 +918,7 @@
                               </div>
                             </form>
                           </td>
+                          {% endif %}
                         </tr>
                       {% endfor %}
                     </tbody>
@@ -922,4 +937,8 @@
       </div>
 
     </div>
+{% endblock %}
+
+{% block scripts %}
+  <script defer src="{{ url_for('static', filename='js/deferir-folgas.js') }}"></script>
 {% endblock %}

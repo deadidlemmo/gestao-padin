@@ -1,0 +1,66 @@
+<section class="deferir-revisao" aria-labelledby="revisao-folgas-titulo">
+  <div class="revisao-topo">
+    <h2 id="revisao-folgas-titulo">{{ "Conflitos de folga" if revisao.avisos else "Confirmar deferimento" }}</h2>
+    <p>
+      {% if revisao.avisos %}
+        Há folgas ou pedidos de outros servidores do mesmo cargo nas datas abaixo.
+      {% else %}
+        {{ revisao.total }} {{ "solicitação selecionada" if revisao.total == 1 else "solicitações selecionadas" }}.
+      {% endif %}
+    </p>
+  </div>
+
+  {%- if revisao.avisos or revisao.atualizada or revisao.indisponiveis %}
+    <div class="revisao-corpo">
+      {% if revisao.atualizada %}
+        <p class="revisao-aviso" role="status">A lista foi atualizada. Confira os dados antes de confirmar.</p>
+      {% endif %}
+      {% if revisao.indisponiveis %}
+        <p class="revisao-aviso" role="status">Pedidos já analisados ou removidos foram excluídos desta decisão.</p>
+      {% endif %}
+      {% for aviso in revisao.avisos %}
+        <section class="revisao-grupo">
+          <h3>{{ aviso.nome }}</h3>
+          <p>{{ aviso.cargo }} · {{ aviso.periodo }}</p>
+          <p>Pedido em {{ formatar_datahora_brasil(aviso.solicitado_em, "%d/%m/%Y às %H:%M:%S") or "horário não registrado" }}</p>
+          <ul class="conflitos-lista" aria-label="Folgas que coincidem com a solicitação">
+            {% for conflito in aviso.conflitos %}
+              <li class="conflito-item">
+                <div class="conflito-item-topo">
+                  <strong>{{ conflito.nome }}</strong>
+                  <span class="status-pill {{ 'status-deferido' if conflito.deferida else 'status-em-espera' }}">
+                    {{ "Deferida" if conflito.deferida else "Pendente" }}
+                  </span>
+                </div>
+                <small>{{ conflito.cargo }} · {{ conflito.periodo }}</small>
+                {% if not conflito.deferida %}
+                  <small>
+                    {{ formatar_datahora_brasil(conflito.solicitado_em, "Pedido em %d/%m/%Y às %H:%M:%S") or "Horário do pedido não registrado" }}
+                    {% if conflito.anterior %} · <strong>Enviado antes</strong>{% endif %}
+                    {% if conflito.selecionada %} · Também selecionada{% endif %}
+                  </small>
+                {% endif %}
+              </li>
+            {% endfor %}
+          </ul>
+        </section>
+      {% endfor %}
+    </div>
+  {% endif %}
+
+  <form method="POST" class="revisao-acoes" data-deferir-form data-submit-guard="off">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <input type="hidden" name="confirmacao" value="{{ revisao.token }}">
+    {% if revisao.em_lote %}
+      <input type="hidden" name="em_lote" value="1">
+      {% for id in revisao.ids %}<input type="hidden" name="folga_ids" value="{{ id }}">{% endfor %}
+    {% else %}
+      <input type="hidden" name="folga_id" value="{{ revisao.ids[0] }}">
+    {% endif %}
+    <a class="decision-btn" href="{{ url_for('deferir_folgas') }}" data-fechar-revisao>Voltar</a>
+    <button type="submit" name="status" value="deferido" class="decision-btn decision-btn--primary">
+      <i class="fas fa-check" aria-hidden="true"></i>
+      {{ "Confirmar deferimento" if revisao.total == 1 else "Deferir " ~ revisao.total ~ " solicitações" }}
+    </button>
+  </form>
+</section>
