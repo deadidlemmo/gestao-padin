@@ -264,6 +264,7 @@
       align-items:stretch;
     }
     .agendamento + .agendamento { margin-top:6px; }
+    .calendar .ponto-registro .ag-motivo { padding-inline:4px; letter-spacing:0; }
 
     .calendar .agenda-em-espera { background:#fed7aa; color:#7c2d12; border-color:var(--warning); font-weight:700; }
     .calendar .agenda-em-espera:hover { background:#ffedd5; }
@@ -602,6 +603,10 @@
     .legenda h3{ text-align:left; margin:0 0 10px; color:var(--text-muted); font-size:13px; text-transform:uppercase; letter-spacing:.08em; }
     .legenda div{ display:flex; align-items:center; margin-bottom:6px; gap:10px; font-size:13px; color:var(--text-main); }
     .legenda .cor{ width:22px; height:22px; border-radius:999px; border:1px solid #cbd5f5; box-shadow:0 2px 6px rgba(15,23,42,.16); }
+    .legenda-siglas { margin-top:10px; font-size:13px; }
+    .legenda-siglas summary { cursor:pointer; font-weight:700; }
+    .legenda-siglas ul { columns:2; padding-inline-start:18px; }
+    .legenda-siglas li { break-inside:avoid; margin-bottom:4px; }
 
     /* ✅ amostra do “professor sem substituição” na legenda */
     .legenda .cor-no-sub{
@@ -852,7 +857,7 @@
             {% set eventos = (eventos_por_data.get(current_day, []) if eventos_por_data is defined else []) %}
             {% set folgas = folgas_por_data.get(current_day, []) %}
 
-            <div class="day {% if current_day == hoje %}today{% endif %}">
+            <div class="day {% if current_day == hoje %}today{% endif %}" data-data="{{ current_day.isoformat() }}">
               {{ day }}
 
               {# EVENTOS DA ESCOLA #}
@@ -880,6 +885,10 @@
               {% if folgas %}
                 {% for folga in folgas %}
                   {% set motivo_txt = (folga.motivo or folga.tipo or folga.tipo_folga or '')|upper %}
+                  {% set motivo_label = rotulos_motivos.get(motivo_txt, motivo_txt) %}
+                  {% set motivo_sigla = siglas_motivos.get(motivo_txt, motivo_txt) %}
+                  {% set origem_agendamento = folga.origem|default('agendamento') == 'agendamento' %}
+                  {% set editar_sub = can_edit_sub and origem_agendamento %}
                   {% set texto_obs = (
                         folga.observacao
                         or folga.observacoes
@@ -896,7 +905,7 @@
                     {# ===== NOME NORMALIZADO (somente exibição) ===== #}
                     {% set nome_full_disp = (folga.funcionario.nome or '')|pt_title %}
                     {% set abreviado = (folga.funcionario.nome or '')|abbr_name %}
-                    {% set info_modal = nome_full_disp ~ ' — ' ~ motivo_txt ~ ' (' ~ current_day.strftime('%d/%m/%Y') ~ ')' %}
+                    {% set info_modal = nome_full_disp ~ ' — ' ~ motivo_label ~ ' (' ~ current_day.strftime('%d/%m/%Y') ~ ')' %}
 
                     {# ===== PROFESSOR? (cargos informados: Prof. Adjunto, I, II, III, IV) ===== #}
                     {% set cargo_blob = (
@@ -923,26 +932,29 @@
                         {% elif folga.status == 'deferido' %}agenda-deferido
                         {% elif folga.status == 'indeferido' %}agenda-indeferido
                         {% endif %}
-                        {% if can_edit_sub %} clickable{% endif %}
+                        {% if editar_sub %} clickable{% endif %}
+                        {% if not origem_agendamento %} ponto-registro{% endif %}
                       "
+                      title="{{ nome_full_disp }} — {{ motivo_label }}{% if editar_sub %} · Editar substituição{% endif %}"
+                      {% if origem_agendamento %}
                       data-ag-id="{{ folga.id }}"
                       data-sub-nome="{{ (folga.nome_substituto or '')|e }}"
                       data-info="{{ info_modal|e }}"
                       data-is-prof="{{ '1' if is_professor else '0' }}"
-                      {% if can_edit_sub %}
+                      {% endif %}
+                      {% if editar_sub %}
                         role="button"
                         tabindex="0"
-                        title="Clique para editar substituição"
                         onclick="openSubModalFromEl(this)"
                         onkeydown="handleAgKey(event, this)"
                       {% endif %}
                     >
                       <div class="ag-title" data-ag-title="1">
                         <span class="ag-name" data-ag-name="1">{{ abreviado }}</span>
-                        <span class="ag-motivo" data-ag-motivo="1">{{ motivo_txt }}</span>
+                        <span class="ag-motivo" data-ag-motivo="1">{{ motivo_sigla }}</span>
                       </div>
 
-                      <div class="ag-sub-lines" data-sub-lines="1"></div>
+                      {% if origem_agendamento %}<div class="ag-sub-lines" data-sub-lines="1"></div>{% endif %}
                     </div>
                   {% endif %}
                 {% endfor %}
@@ -954,11 +966,19 @@
         <div class="legenda">
           <h3>Legenda</h3>
           <div><span class="cor" style="background-color:#e0edff; border: 1px solid rgba(29,78,216,.35);"></span><strong>Evento da escola</strong></div>
-          <div><span class="cor" style="background-color:#fed7aa;"></span><strong>Folga em espera</strong></div>
-          <div><span class="cor" style="background-color:#a7f3d0;"></span><strong>Folga deferida</strong></div>
-          <div><span class="cor" style="background-color:#fecaca;"></span><strong>Folga indeferida</strong></div>
+          <div><span class="cor" style="background-color:#fed7aa;"></span><strong>Em espera</strong></div>
+          <div><span class="cor" style="background-color:#a7f3d0;"></span><strong>Deferido</strong></div>
+          <div><span class="cor" style="background-color:#fecaca;"></span><strong>Indeferido</strong></div>
           <div><span class="cor cor-no-sub"></span><strong>Professor sem substituição</strong></div>
           <div><span class="cor" style="background-color:#e9f2ff; border: 2px solid #007bff;"></span><strong>Dia atual</strong></div>
+          <details class="legenda-siglas">
+            <summary>Siglas dos motivos</summary>
+            <ul>
+              {% for codigo, motivo in rotulos_motivos.items() %}
+                <li><strong>{{ siglas_motivos.get(codigo, codigo) }}</strong>: {{ motivo }}</li>
+              {% endfor %}
+            </ul>
+          </details>
         </div>
       </div>
     </div>
@@ -1510,6 +1530,36 @@
 
     // ====== INIT ======
     document.addEventListener('DOMContentLoaded', () => {
+      const grade = document.querySelector('.calendar');
+      let ultimaGrade = grade?.innerHTML;
+      let atualizando = false;
+      let ultimaConsulta = 0;
+      async function atualizarGrade() {
+        if (!grade || document.hidden || atualizando || Date.now() - ultimaConsulta < 1500 ||
+            document.querySelector('#subModal.open') || grade.contains(document.activeElement)) return;
+        atualizando = true;
+        ultimaConsulta = Date.now();
+        try {
+          const resposta = await fetch(location.href, { cache: 'no-store', credentials: 'same-origin' });
+          if (!resposta.ok || resposta.redirected) return;
+          const nova = new DOMParser().parseFromString(await resposta.text(), 'text/html').querySelector('.calendar');
+          if (!nova || nova.innerHTML === ultimaGrade ||
+              document.querySelector('#subModal.open') || grade.contains(document.activeElement)) return;
+          ultimaGrade = nova.innerHTML;
+          grade.replaceChildren(...nova.childNodes);
+          grade.querySelectorAll('[data-sub-nome]').forEach(renderSubLinesForEl);
+          scheduleRefitAll();
+        } catch {
+          // Mantém a última grade em caso de falha de rede.
+        } finally {
+          atualizando = false;
+        }
+      }
+
+      window.addEventListener('focus', atualizarGrade);
+      window.addEventListener('pageshow', event => { if (event.persisted) atualizarGrade(); });
+      document.addEventListener('visibilitychange', atualizarGrade);
+      window.setInterval(atualizarGrade, 60000);
       document.querySelectorAll('.agendamento').forEach(el => renderSubLinesForEl(el)); // ✅ aplica também o ag-no-sub
       scheduleRefitAll();
 

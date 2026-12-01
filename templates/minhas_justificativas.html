@@ -66,12 +66,23 @@
     @media (min-width:640px){ .agenda-headline{ flex-direction:row; justify-content:space-between; align-items:center; } .agenda-title{ font-size:1.1rem; } }
 
     /* Controles (busca, filtro, tamanho de página) */
-    .controls{ display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:8px 0 12px; }
-    .controls .control{ display:flex; align-items:center; gap:6px; }
-    .controls input[type="search"], .controls select{
-      padding:8px 10px; border:1px solid var(--border-soft); border-radius:10px; font-size:.9rem; background:#fff;
+    .agenda-card .controls{
+      display:grid; grid-template-columns:minmax(0, 1fr) auto auto auto;
+      gap:8px; align-items:stretch; width:100%; max-width:none;
+      padding:0; background:none; box-shadow:none; margin:8px 0 12px;
     }
-    .summary{ font-size:.86rem; color:#4b5563; margin-left:auto; }
+    .controls .control{ display:flex; align-items:center; min-width:0; }
+    .controls input[type="search"], .controls select{
+      box-sizing:border-box; width:100%; min-width:0; height:38px;
+      padding:6px 9px; border:1px solid var(--border-soft); border-radius:6px; font-size:.9rem; background:#fff;
+    }
+    .controls .history-filter{ height:38px; white-space:nowrap; }
+    .summary{ grid-column:1/-1; font-size:.86rem; color:#4b5563; text-align:right; }
+    @media (max-width:640px){
+      .agenda-card .controls{ grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto; }
+      .controls .control:first-child{ grid-column:1/-1; }
+    }
+    @media (max-width:360px){ .controls .history-filter{ grid-column:1/-1; justify-self:end; } }
 
     /* Tabela + responsividade */
     .table-wrapper{ overflow-x:auto; border:1px solid #eef2f7; border-radius:12px; }
@@ -81,6 +92,32 @@
     tbody tr:nth-child(even){ background:#f9fafb; }
     tbody tr:hover{ background:#f7fbff; }
     @media (max-width:768px){ thead th,tbody td{ font-size:.8rem; padding:6px 4px; } }
+    #agendamentosTable{ min-width:535px; table-layout:fixed; }
+    #agendamentosTable .w-data{ width:15%; }
+    #agendamentosTable .w-status{ width:16%; }
+    #agendamentosTable .w-substituicao{ width:17%; }
+    #agendamentosTable .w-declaracao{ width:18%; }
+    #agendamentosTable .w-opcoes{ width:9%; }
+    #agendamentosTable td:nth-child(2), #agendamentosTable th:nth-child(2){ text-align:left; padding-inline:9px; }
+    #agendamentosTable td:nth-child(2){ overflow-wrap:anywhere; }
+    #agendamentosTable .declaration-link{ padding:5px 7px; }
+    #agendamentosTable .mobile-col-title{ display:none; }
+    @media (max-width:600px){
+      #agendamentosTable{ min-width:300px; }
+      #agendamentosTable .w-data{ width:69px; }
+      #agendamentosTable .w-status{ width:66px; }
+      #agendamentosTable .w-substituicao{ width:30px; }
+      #agendamentosTable .w-declaracao{ width:34px; }
+      #agendamentosTable .w-opcoes{ width:32px; }
+      #agendamentosTable td:nth-child(2), #agendamentosTable th:nth-child(2){ padding-inline:4px; }
+      #agendamentosTable td:nth-child(2){ overflow-wrap:break-word; font-size:.76rem; }
+      #agendamentosTable thead th:nth-child(n+4){ padding-inline:1px; font-size:.7rem; letter-spacing:0; }
+      #agendamentosTable .desktop-col-title, #agendamentosTable .sub-text:not(.muted){ display:none; }
+      #agendamentosTable .mobile-col-title{ display:inline; }
+      #agendamentosTable .declaration-link{ padding:4px; font-size:.7rem; }
+      #agendamentosTable .declaration-link i{ display:none; }
+      #agendamentosTable .status-pill{ padding-inline:3px; font-size:.72rem; }
+    }
 
     /* Status pill */
     .status-pill{ display:inline-flex; align-items:center; justify-content:center; padding:2px 10px; border-radius:999px; font-size:.8rem; font-weight:700; white-space:nowrap; }
@@ -383,7 +420,7 @@
           <div class="control">
             <label for="status" class="sr-only">Status</label>
             <select id="status" name="status" aria-label="Filtrar por status">
-              <option value="">Todos os status</option>
+              <option value="">Todos</option>
               {% for codigo, rotulo in status_map.items() %}
                 <option value="{{ codigo }}"{% if codigo == status %} selected{% endif %}>{{ rotulo }}</option>
               {% endfor %}
@@ -402,16 +439,19 @@
         </form>
 
         {% if agendamentos %}
-          <div class="table-wrapper">
+          <div class="table-wrapper" role="region" aria-label="Tabela de justificativas" tabindex="0">
             <table id="agendamentosTable">
+              <colgroup>
+                <col class="w-data"><col><col class="w-status"><col class="w-substituicao"><col class="w-declaracao"><col class="w-opcoes">
+              </colgroup>
               <thead>
                 <tr>
                   <th>Data</th>
                   <th>Motivo</th>
                   <th>Status</th>
-                  <th>Substituição</th>
-                  <th>Declaração</th>
-                  <th>Opções</th>
+                  <th aria-label="Substituição"><span class="desktop-col-title">Substituição</span><span class="mobile-col-title">Sub.</span></th>
+                  <th aria-label="Declaração"><span class="desktop-col-title">Declaração</span><span class="mobile-col-title">PDF</span></th>
+                  <th aria-label="Opções"><span class="desktop-col-title">Opções</span><span class="mobile-col-title">Ação</span></th>
                 </tr>
               </thead>
               <tbody>
@@ -426,13 +466,13 @@
                   {% set declaracao_url = url_for('agendamento_declaracao_ponto', agendamento_id=ag.id) %}
                 {% elif ag.tipo == 'justificativa' and s == 'deferido' %}
                   {% set declaracao_url = url_for('justificativa_ponto_declaracao', pedido_id=ag.id) %}
-                {% elif ag.tipo == 'esquecimento' and ag.tem_horario %}
+                {% elif ag.tipo == 'esquecimento' and ag.tem_horario and s == 'deferido' %}
                   {% set declaracao_url = url_for('esquecimento_ponto_declaracao', esquecimento_id=ag.id) %}
                 {% endif %}
                 <tr data-status="{{ s }}">
                   <td>{{ ag.data.strftime('%d/%m/%Y') }}{% if ag.tipo == 'justificativa' and ag.data_fim and ag.data_fim != ag.data %} a {{ ag.data_fim.strftime('%d/%m/%Y') }}{% endif %}</td>
 
-                  <td>{{ motivo_label }}</td>
+                  <td>{% for parte in motivo_label.split('/') %}{% if not loop.first %}/<wbr>{% endif %}{{ parte }}{% endfor %}</td>
 
                   <td>
                     <span class="status-pill
@@ -460,6 +500,7 @@
                       <button
                         type="button"
                         class="sub-edit-btn js-edit-sub"
+                        aria-label="{{ 'Editar substituições. Atual: ' ~ sub_nome if sub_nome else 'Editar substituições' }}"
                         title="Editar substituições (M/I/T/N)"
                         data-url="{{ url_for('atualizar_substituto_agendamento', agendamento_id=ag.id) }}"
                         data-current="{{ sub_nome|e }}"
@@ -477,11 +518,12 @@
                       {% if declaracao_url %}
                         <a class="proto-link declaration-link"
                            href="{{ declaracao_url }}"
+                           aria-label="Declaração"
                            target="_blank"
                            rel="noopener"
-                           title="{% if s == 'deferido' %}Abrir declaração institucional assinada{% else %}Abrir declaração sem assinatura da chefia{% endif %}">
+                           title="{% if s == 'deferido' and ag.tipo != 'esquecimento' %}Abrir declaração institucional assinada{% else %}Abrir declaração sem assinatura da chefia{% endif %}">
                           <i class="fas fa-file-signature" aria-hidden="true"></i>
-                          <span>Declaração</span>
+                          <span class="desktop-col-title">Declaração</span><span class="mobile-col-title" aria-hidden="true">PDF</span>
                         </a>
                       {% else %}
                         <span style="font-size:.8rem; color:#6b7280;">—</span>

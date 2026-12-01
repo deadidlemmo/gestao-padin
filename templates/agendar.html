@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}Justificar Ponto | Folgas e Ausências{% endblock %}
+{% block title %}Justificar Ponto{% endblock %}
 
 {% block body_class %}page-agendar{% endblock %}
 
@@ -472,6 +472,7 @@
         var minutosGroup = document.getElementById("minutos_group");
         var horasInput = document.getElementById("quantidade_horas");
         var minutosInput = document.getElementById("quantidade_minutos");
+        document.getElementById("quantidade_bh_group").hidden = motivo !== "BH";
 
         if (motivo === "BH") {
           if (dataReferenciaGroup) dataReferenciaGroup.style.display = "block";
@@ -549,6 +550,23 @@
       function toggleMotivoFields() {
         toggleDataReferencia();
         togglePeriodoLM();
+
+        const option = document.getElementById("motivo").selectedOptions[0];
+        const legado = option?.dataset.legado === "1";
+        const esquecimento = option?.value === "ESQUECIMENTO";
+        const marcacoes = document.getElementById("marcacoes_esquecimento");
+        marcacoes.hidden = !esquecimento;
+        marcacoes.disabled = !esquecimento;
+        document.getElementById("rotulo_data").textContent = legado ? "Data da Folga" : "Data da ocorrência";
+        document.getElementById("detalhe_dispensa").hidden = option?.value !== "DL";
+        const rotuloEnvio = document.getElementById("rotulo_envio");
+        if (rotuloEnvio) rotuloEnvio.textContent = legado ? "Solicitar Agendamento" : "Enviar justificativa";
+        document.getElementById("info_agendamento").hidden = !legado;
+
+        const substituicao = document.getElementById("substituicao_group");
+        substituicao.hidden = !legado || substituicao.dataset.disponivel !== "1";
+        document.getElementById("havera_substituicao").disabled = substituicao.hidden;
+        toggleSubstituto();
       }
 
       function toggleSubstituto() {
@@ -557,7 +575,9 @@
         var input = document.getElementById("nome_substituto");
         if (!select || !group) return;
 
-        if (select.value === "Sim") {
+        const mostrar = !select.disabled && select.value === "Sim";
+        if (input) input.disabled = !mostrar;
+        if (mostrar) {
           group.style.display = "block";
           if (input) input.setAttribute("required", "true");
         } else {
@@ -651,6 +671,20 @@
         var dataFolgaInput = document.getElementById("data");
 
         if (tipoFolgaField) tipoFolgaField.value = motivo;
+
+        if (document.getElementById("motivo").selectedOptions[0]?.dataset.legado !== "1") {
+          if (!dataFolgaInput?.value) {
+            handleValidationError("Informe a data da ocorrência.");
+            event?.preventDefault();
+            return false;
+          }
+          if (motivo === "ESQUECIMENTO" && !Array.from(document.querySelectorAll("#marcacoes_esquecimento input")).some(input => input.value)) {
+            handleValidationError("Informe pelo menos um horário de marcação.");
+            event?.preventDefault();
+            return false;
+          }
+          return true;
+        }
 
         if (motivo === "LM") {
           var dtIniEl = document.getElementById("data_inicio");
@@ -773,6 +807,17 @@
 
 {% block styles %}
     <style>
+      #agendarForm [hidden], #info_agendamento[hidden] { display: none !important; }
+      #agendarForm .marcacoes-ponto {
+        min-width: 0;
+        margin: 0;
+        padding: 10px 12px;
+        border: 1px solid #d9e1eb;
+        border-radius: 8px;
+      }
+      #agendarForm .marcacoes-ponto legend { padding: 0 5px; font-size: .9rem; font-weight: 700; }
+      #agendarForm .marcacoes-ponto .periodo-grid { margin: 0; }
+
       :root {
         --bg: #f3f4f6;
         --ink: #0f172a;
@@ -2096,22 +2141,14 @@
             <i class="fas fa-calendar-day"></i>
           </div>
           <div class="page-header-content">
-            <p class="page-header-title">Folgas e Ausências</p>
-            <a href="{{ url_for('justificar_ponto') }}">Todos os motivos</a>
-            <p class="page-header-subtitle">
-              Selecione o motivo e informe as datas necessárias para registrar
-              sua solicitação.
-            </p>
+            <p class="page-header-title">Justificar Ponto</p>
+            <a href="{{ url_for('minhas_justificativas') }}">Minhas Justificativas</a>
           </div>
         </div>
 
         <div class="card-agendar">
           <div class="card-agendar-header">
-            <h1><i class="fas fa-edit"></i> Dados do Agendamento</h1>
-            <p>
-              Preencha os campos e clique em
-              <strong>Solicitar Agendamento</strong>.
-            </p>
+            <h1><i class="fas fa-edit"></i> Dados da Solicitação</h1>
           </div>
 
           <form
@@ -2120,8 +2157,10 @@
             onsubmit="return validateForm(event);"
           >
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
+            <input type="hidden" name="submission_token" value="{{ submission_token() }}" />
 
             <div class="form-grid">
+              {% set escolhido = request.values.get('motivo', 'AB')|upper %}
               <div class="input-group">
                 <label for="nome"
                   ><i class="fas fa-user"></i> Nome do Funcionário</label
@@ -2150,7 +2189,7 @@
 
               <div class="input-group">
                 <label for="motivo"
-                  ><i class="fas fa-list-alt"></i> Motivo da Ausência</label
+                  ><i class="fas fa-list-alt"></i> Motivo da Justificativa</label
                 >
                 <select
                   id="motivo"
@@ -2158,19 +2197,32 @@
                   required
                   onchange="toggleMotivoFields()"
                 >
-                  {% set escolhido = request.values.get('motivo', '')|upper %}
-                  {% for codigo, rotulo in [('AB', 'Abonada'), ('BH', 'Banco de Horas'), ('DL', 'Dispensa Legal'), ('DS', 'Doação de Sangue'), ('TRE', 'TRE'), ('LM', 'Licença Médica'), ('FS', 'Falta Simples')] %}
-                    <option value="{{ codigo }}"{% if escolhido == codigo %} selected{% endif %}>{{ rotulo }} ({{ codigo }})</option>
+                  {% for codigo, rotulo in motivos.items() %}
+                    <option value="{{ codigo }}" data-legado="{{ '1' if codigo in motivos_legados else '0' }}"{% if escolhido == codigo %} selected{% endif %}>{{ rotulo }}</option>
                   {% endfor %}
                 </select>
               </div>
 
+              <p id="detalhe_dispensa" class="page-header-subtitle" {% if escolhido != 'DL' %}hidden{% endif %}>Convocação para o Tribunal do Júri. Apresente o comprovante à unidade escolar.</p>
+
               <div class="input-group" id="data_single_group">
                 <label for="data"
-                  ><i class="fas fa-calendar-alt"></i> Data da Folga</label
+                  ><i class="fas fa-calendar-alt"></i> <span id="rotulo_data">{{ 'Data da Folga' if escolhido in motivos_legados else 'Data da ocorrência' }}</span></label
                 >
-                <input type="date" id="data" name="data" required />
+                <input type="date" id="data" name="data" value="{{ request.form.get('data', '') }}" required />
               </div>
+
+              <fieldset class="marcacoes-ponto" id="marcacoes_esquecimento" {% if escolhido != 'ESQUECIMENTO' %}hidden disabled{% endif %}>
+                <legend>Horários das marcações esquecidas</legend>
+                <div class="periodo-grid">
+                  {% for campo, rotulo in marcacoes_esquecimento.items() %}
+                    <div class="input-group">
+                      <label for="{{ campo }}">{{ rotulo }}</label>
+                      <input type="time" id="{{ campo }}" name="{{ campo }}" value="{{ request.form.get(campo, '') }}">
+                    </div>
+                  {% endfor %}
+                </div>
+              </fieldset>
 
               <div
                 class="input-group"
@@ -2206,7 +2258,7 @@
                 </div>
               </div>
 
-              <div class="input-group">
+              <div class="input-group" id="substituicao_group" data-disponivel="{{ '1' if pode_substituir else '0' }}" {% if not pode_substituir or escolhido not in motivos_legados %}hidden{% endif %}>
                 <label for="havera_substituicao"
                   ><i class="fas fa-user-check"></i> Haverá Substituição? (para
                   professores)</label
@@ -2215,6 +2267,7 @@
                   id="havera_substituicao"
                   name="havera_substituicao"
                   required
+                  {% if not pode_substituir or escolhido not in motivos_legados %}disabled{% endif %}
                   onchange="toggleSubstituto()"
                 >
                   <option value="Não">Não</option>
@@ -2253,7 +2306,7 @@
                 />
               </div>
 
-              <div class="horas-minutos-wrapper">
+              <div class="horas-minutos-wrapper" id="quantidade_bh_group" {% if escolhido != 'BH' %}hidden{% endif %}>
                 <div
                   class="horas-minutos-group"
                   id="horas_group"
@@ -2299,14 +2352,14 @@
               <div class="submit-row">
                 <button type="submit" id="submitBtn" class="submit-btn">
                   <i class="fas fa-calendar-check"></i>
-                  <span>Solicitar Agendamento</span>
+                  <span id="rotulo_envio">{{ 'Solicitar Agendamento' if escolhido in motivos_legados else 'Enviar justificativa' }}</span>
                 </button>
               </div>
             </div>
           </form>
         </div>
 
-        <div class="info-section">
+        <div class="info-section" id="info_agendamento" {% if escolhido not in motivos_legados %}hidden{% endif %}>
           <h2>
             <i class="fas fa-info-circle"></i> Acompanhamento do seu agendamento
           </h2>
