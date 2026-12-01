@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}Meus Agendamentos{% endblock %}
+{% block title %}Minhas Justificativas{% endblock %}
 
 {% block styles %}
   <style>
@@ -130,10 +130,8 @@
 
     /* Paginação */
     .pagination{ margin-top:14px; display:flex; justify-content:center; align-items:center; gap:6px; flex-wrap:wrap; }
-    .pagination button{ border:1px solid #007bff; background:#fff; color:#007bff; padding:4px 9px; border-radius:6px; cursor:pointer; font-size:.85rem; }
-    .pagination button:hover:not(.active):not(:disabled){ background:#007bff; color:#fff; }
-    .pagination button.active{ background:#007bff; color:#fff; font-weight:700; }
-    .pagination button:disabled{ opacity:.5; cursor:default; }
+    .pagination a, .history-filter{ border:1px solid #1165bd; background:#fff; color:#07549e; padding:6px 10px; border-radius:6px; cursor:pointer; font:inherit; text-decoration:none; }
+    .pagination a:hover, .history-filter:hover{ background:#07549e; color:#fff; }
     .pagination span{ font-size:.85rem; color:#555; }
 
     /* Modal (base) */
@@ -364,44 +362,44 @@
       <div class="page-header-card">
         <div class="page-header-icon"><i class="fas fa-calendar-check"></i></div>
         <div class="page-header-content">
-          <p class="page-header-title">Meus Agendamentos</p>
-          <p class="page-header-subtitle">Visualize, filtre e cancele agendamentos em espera.</p>
+          <p class="page-header-title">Minhas Justificativas</p>
+          <a href="{{ url_for('justificar_ponto') }}">Nova justificativa</a>
         </div>
       </div>
 
       <!-- Card principal -->
       <div class="agenda-card">
         <div class="agenda-headline">
-          <div class="agenda-title">Agendamentos de {{ current_user.nome }}</div>
-          <div class="agenda-subtitle">Mais recentes primeiro.</div>
+          <div class="agenda-title">Justificativas de {{ current_user.nome }}</div>
         </div>
 
         <!-- Controles -->
-        <div class="controls" aria-label="Controles de listagem">
+        {% set status_map = {'em_espera':'Em espera','pendente':'Pendente','deferido':'Deferido','indeferido':'Indeferido','registrado':'Registrado'} %}
+        <form method="get" class="controls" aria-label="Filtros">
           <div class="control">
             <label for="q" class="sr-only">Buscar</label>
-            <input id="q" type="search" placeholder="Buscar por motivo/data…" aria-label="Buscar">
+            <input id="q" name="q" type="search" placeholder="Buscar por motivo ou data" value="{{ q }}" aria-label="Buscar">
           </div>
           <div class="control">
             <label for="status" class="sr-only">Status</label>
-            <select id="status" aria-label="Filtrar por status">
+            <select id="status" name="status" aria-label="Filtrar por status">
               <option value="">Todos os status</option>
-              <option value="em_espera">Em Espera</option>
-              <option value="pendente">Pendente</option>
-              <option value="deferido">Deferido</option>
-              <option value="indeferido">Indeferido</option>
+              {% for codigo, rotulo in status_map.items() %}
+                <option value="{{ codigo }}"{% if codigo == status %} selected{% endif %}>{{ rotulo }}</option>
+              {% endfor %}
             </select>
           </div>
           <div class="control">
             <label for="pageSize" class="sr-only">Itens por página</label>
-            <select id="pageSize" aria-label="Itens por página">
-              <option value="5">5 por página</option>
-              <option value="10" selected>10 por página</option>
-              <option value="20">20 por página</option>
+            <select id="pageSize" name="per_page" aria-label="Itens por página">
+              {% for tamanho in ([5, 10, 20] if per_page in [5, 10, 20] else [5, 10, 20, per_page]) %}
+                <option value="{{ tamanho }}"{% if tamanho == per_page %} selected{% endif %}>{{ tamanho }} por página</option>
+              {% endfor %}
             </select>
           </div>
-          <div id="summary" class="summary" aria-live="polite"></div>
-        </div>
+          <button type="submit" class="history-filter"><i class="fas fa-filter" aria-hidden="true"></i> Filtrar</button>
+          <div class="summary">{{ total }} registro(s)</div>
+        </form>
 
         {% if agendamentos %}
           <div class="table-wrapper">
@@ -417,24 +415,22 @@
                 </tr>
               </thead>
               <tbody>
-                {% set status_map = {'em_espera':'Em Espera','pendente':'Pendente','deferido':'Deferido','indeferido':'Indeferido'} %}
-                {% set motivo_map = {
-                  'AB':'Abonada',
-                  'BH':'Banco de Horas',
-                  'DS':'Doação de Sangue',
-                  'TRE':'TRE',
-                  'LM':'Licença Médica',
-                  'FS':'Falta Simples',
-                  'DL':'Dispensa Legal'
-                } %}
-                {% for ag in agendamentos|sort(attribute='data', reverse=True) %}
+                {% for ag in agendamentos %}
                 {% set s = (ag.status or '')|lower %}
                 {% set mraw = (ag.motivo or '') %}
                 {% set mkey = (mraw|string)|trim|upper %}
                 {% set sub_nome = (ag.nome_substituto or '')|string|trim %}
-                {% set motivo_label = motivo_map.get(mkey, ag.motivo | default('Não informado')) %}
+                {% set motivo_label = rotulos.get(mkey, ag.motivo or 'Não informado') %}
+                {% set declaracao_url = '' %}
+                {% if ag.tipo == 'agendamento' and s in ['em_espera', 'pendente', 'deferido'] and mkey not in ['FS', 'LM'] %}
+                  {% set declaracao_url = url_for('agendamento_declaracao_ponto', agendamento_id=ag.id) %}
+                {% elif ag.tipo == 'justificativa' and s == 'deferido' %}
+                  {% set declaracao_url = url_for('justificativa_ponto_declaracao', pedido_id=ag.id) %}
+                {% elif ag.tipo == 'esquecimento' and ag.tem_horario %}
+                  {% set declaracao_url = url_for('esquecimento_ponto_declaracao', esquecimento_id=ag.id) %}
+                {% endif %}
                 <tr data-status="{{ s }}">
-                  <td>{{ ag.data.strftime('%d/%m/%Y') }}</td>
+                  <td>{{ ag.data.strftime('%d/%m/%Y') }}{% if ag.tipo == 'justificativa' and ag.data_fim and ag.data_fim != ag.data %} a {{ ag.data_fim.strftime('%d/%m/%Y') }}{% endif %}</td>
 
                   <td>{{ motivo_label }}</td>
 
@@ -460,6 +456,7 @@
                         {% endif %}
                       </span>
 
+                      {% if ag.tipo == 'agendamento' %}
                       <button
                         type="button"
                         class="sub-edit-btn js-edit-sub"
@@ -470,15 +467,16 @@
                       >
                         <i class="fas fa-pen"></i>
                       </button>
+                      {% endif %}
                     </div>
                   </td>
 
                   <!-- Documentos PDF -->
                   <td>
                     <div class="doc-links">
-                      {% if s in ['em_espera', 'pendente', 'deferido'] and mkey not in ['FS', 'LM'] %}
+                      {% if declaracao_url %}
                         <a class="proto-link declaration-link"
-                           href="{{ url_for('agendamento_declaracao_ponto', agendamento_id=ag.id) }}"
+                           href="{{ declaracao_url }}"
                            target="_blank"
                            rel="noopener"
                            title="{% if s == 'deferido' %}Abrir declaração institucional assinada{% else %}Abrir declaração sem assinatura da chefia{% endif %}">
@@ -492,7 +490,7 @@
                   </td>
 
                   <td>
-                    {% if s in ['em_espera', 'pendente'] %}
+                    {% if ag.tipo == 'agendamento' and s in ['em_espera', 'pendente'] %}
                       <a href="javascript:void(0);" class="delete-btn" onclick="confirmDelete({{ ag.id }})" title="Excluir agendamento">
                         <i class="fas fa-times"></i>
                       </a>
@@ -507,9 +505,15 @@
           </div>
 
           <!-- Paginação -->
-          <nav id="pagination" class="pagination" aria-label="Paginação"></nav>
+          {% if pages > 1 %}
+            <nav class="pagination" aria-label="Paginação">
+              {% if page > 1 %}<a href="{{ url_for('minhas_justificativas', page=page - 1, per_page=per_page, q=q, status=status) }}">Anterior</a>{% endif %}
+              <span>Página {{ page }} de {{ pages }}</span>
+              {% if page < pages %}<a href="{{ url_for('minhas_justificativas', page=page + 1, per_page=per_page, q=q, status=status) }}">Próxima</a>{% endif %}
+            </nav>
+          {% endif %}
         {% else %}
-          <div class="no-data">Você não tem agendamentos cadastrados.</div>
+          <div class="no-data">Nenhuma justificativa encontrada.</div>
         {% endif %}
       </div>
 
@@ -861,102 +865,5 @@
       window.addEventListener('pageshow', () => closeSubModal());
     });
 
-    // =========================
-    // Paginação + filtros (front-end)
-    // =========================
-    document.addEventListener('DOMContentLoaded', () => {
-      const table = document.getElementById('agendamentosTable');
-      if (!table) return;
-
-      const tbody = table.querySelector('tbody');
-      const allRows = Array.from(tbody.querySelectorAll('tr'));
-      const q = document.getElementById('q');
-      const statusSel = document.getElementById('status');
-      const pageSizeSel = document.getElementById('pageSize');
-      const pagination = document.getElementById('pagination');
-      const summary = document.getElementById('summary');
-
-      let rowsPerPage = parseInt(localStorage.getItem('ag_page_size') || '10', 10);
-      pageSizeSel.value = String(rowsPerPage);
-      let currentPage = 1;
-      let filteredRows = allRows.slice();
-
-      function normalize(s){ return (s||'').toString().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,''); }
-
-      function applyFilters(){
-        const qv = normalize(q.value);
-        const sv = statusSel.value;
-
-        filteredRows = allRows.filter(row => {
-          const statusOk = !sv || (row.dataset.status === sv);
-          if (!statusOk) return false;
-          if (!qv) return true;
-          const text = normalize(row.textContent);
-          return text.includes(qv);
-        });
-
-        const maxPage = Math.max(1, Math.ceil(filteredRows.length / rowsPerPage));
-        if (currentPage > maxPage) currentPage = 1;
-
-        render();
-      }
-
-      function render(){
-        allRows.forEach(r => r.style.display = 'none');
-
-        const start = (currentPage - 1) * rowsPerPage;
-        const end = start + rowsPerPage;
-        const pageRows = filteredRows.slice(start, end);
-
-        pageRows.forEach(r => r.style.display = '');
-
-        renderPagination();
-        renderSummary(start, pageRows.length, filteredRows.length);
-      }
-
-      function renderSummary(start, count, total){
-        const from = total ? (start + 1) : 0;
-        const to = start + count;
-        summary.textContent = `Mostrando ${from}–${to} de ${total}`;
-      }
-
-      function renderPagination(){
-        pagination.innerHTML = '';
-        const totalPages = Math.max(1, Math.ceil(filteredRows.length / rowsPerPage));
-        if (totalPages <= 1) return;
-
-        const addBtn = (label, disabled, onClick, active=false) => {
-          const b = document.createElement('button');
-          b.textContent = label;
-          if (active) b.classList.add('active');
-          if (disabled) b.disabled = true;
-          if (onClick) b.addEventListener('click', onClick);
-          pagination.appendChild(b);
-        };
-
-        addBtn('«', currentPage === 1, () => { currentPage--; render(); });
-
-        for (let p = 1; p <= totalPages; p++) {
-          if (p === 1 || p === totalPages || (p >= currentPage - 2 && p <= currentPage + 2)) {
-            addBtn(String(p), false, () => { currentPage = p; render(); }, p === currentPage);
-          } else if (p === currentPage - 3 || p === currentPage + 3) {
-            const span = document.createElement('span'); span.textContent = '…'; pagination.appendChild(span);
-          }
-        }
-
-        addBtn('»', currentPage === totalPages, () => { currentPage++; render(); });
-      }
-
-      q.addEventListener('input', () => { currentPage = 1; applyFilters(); });
-      statusSel.addEventListener('change', () => { currentPage = 1; applyFilters(); });
-      pageSizeSel.addEventListener('change', () => {
-        rowsPerPage = parseInt(pageSizeSel.value, 10);
-        localStorage.setItem('ag_page_size', String(rowsPerPage));
-        currentPage = 1;
-        render();
-      });
-
-      applyFilters();
-    });
   </script>
 {% endblock %}

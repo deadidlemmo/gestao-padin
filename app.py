@@ -10,12 +10,14 @@ from collections import defaultdict
 from datetime import date, timedelta
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from io import BytesIO
 
 from flask import (
     Flask,
     abort,
     current_app,
     flash,
+    g,
     jsonify,
     make_response,
     redirect,
@@ -44,8 +46,8 @@ from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.units import cm, mm
 from reportlab.pdfgen import canvas
-from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy import asc, case, func, inspect, or_, text, tuple_
+from sqlalchemy import asc, case, func, inspect, literal, or_, text, tuple_
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import contains_eager, joinedload, selectinload
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
@@ -668,6 +670,32 @@ class EsquecimentoPonto(db.Model):
     )
 
 
+class JustificativaPonto(db.Model):
+    __tablename__ = "justificativa_ponto"
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False, index=True)
+    motivo = db.Column(db.String(32), nullable=False)
+    descricao = db.Column(db.String(180), nullable=True)
+    data = db.Column(db.Date, nullable=False, index=True)
+    data_fim = db.Column(db.Date, nullable=True)
+    hora_inicio = db.Column(db.Time, nullable=False)
+    hora_fim = db.Column(db.Time, nullable=False)
+    status = db.Column(db.String(16), nullable=False, default="em_espera", index=True)
+    conferido = db.Column(db.Boolean, nullable=False, default=False)
+    solicitado_em = db.Column(db.DateTime, nullable=False, default=datetime.datetime.utcnow)
+    decidido_em = db.Column(db.DateTime, nullable=True)
+    decidido_por_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=True)
+
+    usuario = db.relationship("User", foreign_keys=[user_id])
+
+    __table_args__ = (
+        CheckConstraint("status IN ('em_espera', 'deferido', 'indeferido')", name="ck_just_ponto_status"),
+        CheckConstraint("data_fim IS NULL OR data_fim >= data", name="ck_just_ponto_periodo"),
+        CheckConstraint("hora_fim > hora_inicio", name="ck_just_ponto_horario"),
+    )
+
+
 class TRE(db.Model):
     __tablename__ = "tre"
 
@@ -892,6 +920,17 @@ class AppNotification(db.Model):
         Index("ix_app_notification_user_unread", "user_id", "is_read", "is_cleared"),
         Index("ix_app_notification_entity", "entity_type", "entity_id"),
     )
+
+
+class FormSubmission(db.Model):
+    __tablename__ = "form_submission"
+
+    id = db.Column(db.String(32), primary_key=True)
+    user_id = db.Column(
+        db.Integer, db.ForeignKey("user.id", ondelete="CASCADE"), nullable=False
+    )
+    endpoint = db.Column(db.String(64), nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.datetime.utcnow, nullable=False)
 
 
 class UserHorarioTrabalho(db.Model):
@@ -1956,6 +1995,87 @@ def _require_terms_acceptance():
 
 
 # ===========================================
+# Protecao persistente para formularios que criam lancamentos.
+# A chave e o lancamento devem ser confirmados na mesma transacao.
+# ===========================================
+_SUBMISSION_ENDPOINTS = {
+    "relatar_esquecimento": "minhas_justificativas",
+    "justificar_ponto": "minhas_justificativas",
+}
+
+
+def _submission_serializer():
+    from itsdangerous import URLSafeTimedSerializer
+
+    return URLSafeTimedSerializer(app.secret_key, salt="form-submission-v1")
+
+
+def _new_submission_token():
+    import secrets
+
+    return _submission_serializer().dumps(
+        {"id": secrets.token_hex(16), "user_id": current_user.id, "endpoint": request.endpoint}
+    )
+
+
+@app.context_processor
+def inject_submission_token():
+    return {"submission_token": _new_submission_token}
+
+
+@app.before_request
+def _validate_submission_token():
+    if (
+        request.method != "POST"
+        or request.endpoint not in _SUBMISSION_ENDPOINTS
+        or not current_user.is_authenticated
+    ):
+        return
+
+    from itsdangerous import BadData
+
+    try:
+        payload = _submission_serializer().loads(
+            request.form.get("submission_token", ""), max_age=60 * 60 * 8
+        )
+        if (
+            not isinstance(payload, dict)
+            or payload.get("user_id") != current_user.id
+            or payload.get("endpoint") != request.endpoint
+            or not re.fullmatch(r"[0-9a-f]{32}", str(payload.get("id", "")))
+        ):
+            raise BadData("Invalid submission token")
+    except BadData:
+        flash("Este formulário expirou. Confira os dados e envie novamente.", "warning")
+        return redirect(url_for(request.endpoint), code=303)
+
+    g.submission_id = payload["id"]
+    if db.session.get(FormSubmission, g.submission_id) is not None:
+        flash("Este envio já foi recebido. Confira o registro na consulta.", "info")
+        return redirect(url_for(_SUBMISSION_ENDPOINTS[request.endpoint]), code=303)
+
+
+def _claim_form_submission():
+    """Reserva a chave antes do INSERT; rollback libera tentativas que falharam."""
+    submission_id = g.submission_id
+    db.session.add(
+        FormSubmission(
+            id=submission_id, user_id=current_user.id, endpoint=request.endpoint
+        )
+    )
+    try:
+        # A PK unica serializa duas requisicoes concorrentes, inclusive entre workers.
+        db.session.flush()
+    except IntegrityError:
+        db.session.rollback()
+        if db.session.get(FormSubmission, submission_id) is None:
+            raise
+        flash("Este envio já foi recebido. Confira o registro na consulta.", "info")
+        return False
+    return True
+
+
+# ===========================================
 # AUTENTICAÇÃO / TERMO
 # ===========================================
 @app.route("/login", methods=["GET", "POST"])
@@ -2341,44 +2461,68 @@ def index():
 @login_required
 def minhas_justificativas():
     # Parâmetros de paginação/consulta
-    page = request.args.get("page", default=1, type=int)
+    page = max(1, request.args.get("page", default=1, type=int))
     per_page = request.args.get("per_page", default=10, type=int)
     per_page = max(5, min(per_page, 50))  # limita entre 5 e 50
     q = (request.args.get("q", default="", type=str) or "").strip()
     status = (request.args.get("status", default="", type=str) or "").strip().lower()
 
-    # Query base
-    query = Agendamento.query.filter(Agendamento.funcionario_id == current_user.id)
-
-    # Filtro por status (opcional)
-    if status in ("em_espera", "pendente", "deferido", "indeferido"):
-        query = query.filter(Agendamento.status == status)
-
-    # Busca por texto (motivo) e/ou data (dd/mm/yyyy ou yyyy-mm-dd)
-    if q:
-        like = f"%{q}%"
-        parsed_date = None
+    parsed_date = None
+    for formato in ("%d/%m/%Y", "%Y-%m-%d"):
         try:
-            parsed_date = datetime.datetime.strptime(q, "%d/%m/%Y").date()
-        except Exception:
-            try:
-                parsed_date = datetime.datetime.strptime(q, "%Y-%m-%d").date()
-            except Exception:
-                parsed_date = None
+            parsed_date = datetime.datetime.strptime(q, formato).date()
+            break
+        except ValueError:
+            pass
 
-        if parsed_date:
-            query = query.filter(Agendamento.data == parsed_date)
-        else:
-            # requer: from sqlalchemy import or_
-            query = query.filter(or_(Agendamento.motivo.ilike(like)))
+    rotulos = {**MOTIVOS_DECLARACAO_PONTO, **MOTIVOS_AGENDAMENTO_PONTO}
+    codigos = [codigo for codigo, rotulo in rotulos.items() if q.casefold() in rotulo.casefold()]
+    ag = Agendamento
+    jp = JustificativaPonto
+    esc = EsquecimentoPonto
+    agendados = db.session.query(
+        ag.id.label("id"), ag.data.label("data"), ag.data_fim.label("data_fim"),
+        ag.motivo.label("motivo"), ag.status.label("status"),
+        ag.substituicao.label("substituicao"), ag.nome_substituto.label("nome_substituto"),
+        literal("agendamento").label("tipo"), literal(True).label("tem_horario"),
+    ).filter(ag.funcionario_id == current_user.id)
+    justificativas = db.session.query(
+        jp.id, jp.data, jp.data_fim, jp.motivo, jp.status,
+        literal(None, type_=db.String()), literal(None, type_=db.String()),
+        literal("justificativa"), literal(True),
+    ).filter(jp.user_id == current_user.id)
+    esquecimentos = db.session.query(
+        esc.id, esc.data_esquecimento, literal(None, type_=db.Date()),
+        literal("ESQUECIMENTO"), literal("registrado"),
+        literal(None, type_=db.String()), literal(None, type_=db.String()),
+        literal("esquecimento"),
+        or_(*(getattr(esc, campo).is_not(None) for campo in _MARCACOES_ESQUECIMENTO)),
+    ).filter(esc.user_id == current_user.id)
 
-    # Ordenação (mais recentes primeiro)
-    query = query.order_by(Agendamento.data.desc(), Agendamento.id.desc())
+    if status in ("em_espera", "pendente", "deferido", "indeferido", "registrado"):
+        agendados = agendados.filter(ag.status == status)
+        justificativas = justificativas.filter(jp.status == status)
+        if status != "registrado":
+            esquecimentos = esquecimentos.filter(False)
+    if parsed_date:
+        agendados = agendados.filter(ag.data == parsed_date)
+        justificativas = justificativas.filter(
+            jp.data <= parsed_date, func.coalesce(jp.data_fim, jp.data) >= parsed_date
+        )
+        esquecimentos = esquecimentos.filter(esc.data_esquecimento == parsed_date)
+    elif q:
+        like = f"%{q}%"
+        agendados = agendados.filter(or_(ag.motivo.ilike(like), ag.motivo.in_(codigos)))
+        justificativas = justificativas.filter(or_(jp.motivo.ilike(like), jp.motivo.in_(codigos), jp.descricao.ilike(like)))
+        if "ESQUECIMENTO" not in codigos and q.casefold() not in "esquecimento":
+            esquecimentos = esquecimentos.filter(esc.motivo.ilike(like))
 
-    # Paginação (sem usar .paginate para evitar dependência de versão)
+    linhas = agendados.union_all(justificativas, esquecimentos).subquery()
+    query = db.session.query(linhas).order_by(linhas.c.data.desc(), linhas.c.id.desc(), linhas.c.tipo)
     total = query.count()
+    pages = (total + per_page - 1) // per_page
+    page = min(page, max(pages, 1))
     agendamentos = query.offset((page - 1) * per_page).limit(per_page).all()
-    pages = (total + per_page - 1) // per_page  # ceil
 
     # Opcional: resposta JSON para AJAX
     if request.args.get("format") == "json":
@@ -2388,6 +2532,7 @@ def minhas_justificativas():
                 "id": a.id,
                 "data": a.data.strftime("%Y-%m-%d"),
                 "motivo": a.motivo,
+                "tipo": a.tipo,
                 "status": a.status,
                 # (NOVO - útil para front-end, não atrapalha)
                 "substituicao": getattr(a, "substituicao", None),
@@ -2414,6 +2559,7 @@ def minhas_justificativas():
         pages=pages,
         q=q,
         status=status,
+        rotulos=rotulos,
     )
 
 
@@ -2890,6 +3036,42 @@ DECLARACAO_PONTO_CHEFIA_NOME = "Luciana Rocha Augustinho"
 DECLARACAO_PONTO_CHEFIA_RF = "28045"
 DECLARACAO_PONTO_CHEFIA_CARGO = "Diretor de Unidade Escolar"
 DECLARACAO_PONTO_ESCOLA = "E.M José Padin Mouta"
+MOTIVOS_DECLARACAO_PONTO = {
+    "AB": "Falta abonada de acordo com as Leis nº 845/2020 e nº 911/2022.",
+    "BH": "Compensação de Banco de horas, conforme LC nº 851/2020",
+    "TRE": "Folga T.R.E, conforme comprovação do cartório eleitoral",
+    "DM": "Declaração médica, conforme documento apresentado",
+    "DS": "Doação de sangue, conforme documento",
+    "REUNIAO": "Convocação para reunião de equipe/servidores/pais",
+    "CAPACITACAO": "Capacitação/treinamento",
+    "ATENDIMENTO": "Atendimento a pais/alunos",
+    "VISITAS": "Visitas/ passeios/campeonatos e etc.",
+    "POS_GRADUACAO": "Dispensa para Pós-graduação/Mestrado/Doutorado",
+    "EMPRESTADO": "Servidor emprestado",
+    "REDUCAO": "Redução de carga horária",
+    "MALOTE": "Malote",
+    "TRANSPORTE": "Transporte de alunos/assistidos",
+    "TROCA_HORARIO": "Troca de horário por necessidade do setor",
+    "ATRASO": "Atrasos em face de problema no percurso",
+    "INSTABILIDADE": "Instabilidade na rede/manutenção no ponto",
+    "ESQUECIMENTO": "Esquecimento da marcação",
+    "OUTROS": "Outros",
+}
+MOTIVOS_AGENDAMENTO_PONTO = {
+    "AB": "Abonada",
+    "BH": "Compensação de Banco de Horas",
+    "TRE": "Folga T.R.E.",
+    "DS": "Doação de sangue",
+    "DL": "Dispensa legal",
+    "LM": "Licença médica",
+    "FS": "Falta simples",
+}
+MOTIVOS_NOVA_JUSTIFICATIVA = {
+    codigo: rotulo
+    for codigo, rotulo in MOTIVOS_DECLARACAO_PONTO.items()
+    if codigo not in MOTIVOS_AGENDAMENTO_PONTO and codigo != "ESQUECIMENTO"
+}
+
 DECLARACAO_PONTO_ASSINATURA_ARQUIVOS = (
     "assinatura.png",
     "assinatura_diretora_carimbo.png",
@@ -3055,15 +3237,8 @@ def _motivo_declaracao_ponto(agendamento):
         or ""
     ).strip().upper()
 
-    mapa = {
-        "AB": "Falta abonada de acordo com as Leis nº 845/2020 e nº 911/2022.",
-        "BH": "Compensação de Banco de horas, conforme LC nº 851/2020",
-        "TRE": "Folga T.R.E, conforme comprovação do cartório eleitoral",
-        "LM": "Declaração médica, conforme documento apresentado",
-        "DS": "Doação de sangue, conforme documento",
-    }
-    if motivo in mapa:
-        return motivo, mapa[motivo], ""
+    if motivo in MOTIVOS_DECLARACAO_PONTO and motivo != "OUTROS":
+        return motivo, MOTIVOS_DECLARACAO_PONTO[motivo], ""
 
     outros = _motivo_legivel(motivo)
     return motivo, "Outros", outros
@@ -3113,27 +3288,38 @@ def gerar_declaracao_ponto_pdf(agendamento, usuario) -> str:
     Gera a declaracao institucional para justificativa do ponto eletronico.
     Em deferidos, aplica as imagens cadastradas para o servidor e a chefia.
     """
-    from reportlab.pdfbase.pdfmetrics import stringWidth
-
     if not _agendamento_tem_declaracao_ponto(agendamento):
         raise ValueError("Declaracao de ponto indisponivel para este motivo.")
 
     pdf_path = _declaracao_ponto_abs_path(agendamento.id)
-    deferido = _is_agendamento_deferido(agendamento)
     dt_ini, dt_fim = _periodo_declaracao_agendamento(agendamento)
+    _, motivo_label, outros_texto = _motivo_declaracao_ponto(agendamento)
+    _render_declaracao_ponto(
+        pdf_path, usuario, dt_ini, dt_fim, motivo_label,
+        horario=_horario_declaracao_usuario(usuario, dt_ini),
+        outros_texto=outros_texto,
+        deferido=_is_agendamento_deferido(agendamento),
+        funcionario_id=agendamento.funcionario_id,
+    )
+    return pdf_path
+
+
+def _render_declaracao_ponto(
+    destino, usuario, dt_ini, dt_fim, motivo_label, *, horario,
+    outros_texto="", deferido=False, funcionario_id=None, sem_deferimento=False,
+):
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+
     periodo = bool(dt_ini and dt_fim and dt_fim != dt_ini)
     referencia = (
         f"ao período de {_fmt_data_declaracao(dt_ini)} a {_fmt_data_declaracao(dt_fim)}"
         if periodo
         else f"ao dia {_fmt_data_declaracao(dt_ini)}"
     )
-    horario = _horario_declaracao_usuario(usuario, dt_ini)
     servidor_nome = getattr(usuario, "nome", "") or "................................................................"
     servidor_rf = getattr(usuario, "registro", "") or ".............."
     servidor_cargo = getattr(usuario, "cargo", "") or "........................................................"
-    _, motivo_label, outros_texto = _motivo_declaracao_ponto(agendamento)
-
-    c = canvas.Canvas(pdf_path, pagesize=A4)
+    c = canvas.Canvas(destino, pagesize=A4)
     c.setTitle("Declaração para Justificativa do Ponto Eletrônico")
     c.setAuthor(DECLARACAO_PONTO_ESCOLA)
 
@@ -3160,7 +3346,18 @@ def gerar_declaracao_ponto_pdf(agendamento, usuario) -> str:
         c.line((w - tw) / 2, y_pos - 1.6, (w + tw) / 2, y_pos - 1.6)
 
     def wrap_words(text, max_width, font=body_font, size=body_size):
-        words = str(text or "").split()
+        words = []
+        for word in str(text or "").split():
+            if stringWidth(word, font, size) <= max_width:
+                words.append(word)
+                continue
+            part = ""
+            for char in word:
+                if part and stringWidth(part + char, font, size) > max_width:
+                    words.append(part)
+                    part = ""
+                part += char
+            words.append(part)
         lines = []
         line = []
         for word in words:
@@ -3225,41 +3422,31 @@ def gerar_declaracao_ponto_pdf(agendamento, usuario) -> str:
     left = margin_x
     right = w - margin_x
 
+    if sem_deferimento:
+        set_font(title_font, 9)
+        c.drawString(left, y, "Sem deferimento eletrônico. Assinatura da chefia em branco.")
+        y -= 19
+
+    expressao_horario = (
+        f"nas marcações informadas: {horario}," if sem_deferimento
+        else f"no horário das {horario},"
+    )
     texto_declaracao = (
         f"Eu {DECLARACAO_PONTO_CHEFIA_NOME}, RF {DECLARACAO_PONTO_CHEFIA_RF}, "
         f"cargo/função {DECLARACAO_PONTO_CHEFIA_CARGO}, Escola {DECLARACAO_PONTO_ESCOLA}, "
         f"lotado na Secretaria de Educação, autorizo a justificativa do ponto eletrônico "
-        f"referente {referencia}, no horário das {horario}, do(a) servidor(a) "
+        f"referente {referencia}, {expressao_horario} do(a) servidor(a) "
         f"{servidor_nome}, RF {servidor_rf}, ocupante do cargo/função de "
         f"{servidor_cargo}, em face de:"
     )
     y = draw_justified_paragraph(texto_declaracao, left, y, content_w)
     y -= 3
 
-    opcoes = [
-        "Falta abonada de acordo com as Leis nº 845/2020 e nº 911/2022.",
-        "Compensação de Banco de horas, conforme LC nº 851/2020",
-        "Folga T.R.E, conforme comprovação do cartório eleitoral",
-        "Declaração médica, conforme documento apresentado",
-        "Doação de sangue, conforme documento",
-        "Convocação para reunião de equipe/servidores/pais",
-        "Capacitação/treinamento",
-        "Atendimento a pais/alunos",
-        "Visitas/ passeios/campeonatos e etc.",
-        "Dispensa para Pós-graduação/Mestrado/Doutorado",
-        "Servidor emprestado",
-        "Redução de carga horária",
-        "Malote",
-        "Transporte de alunos/assistidos",
-        "Troca de horário por necessidade do setor",
-        "Atrasos em face de problema no percurso",
-        "Instabilidade na rede/manutenção no ponto",
-        "Esquecimento da marcação",
-    ]
-
     set_font(body_font, body_size)
     line_h = 12.0
-    for opcao in opcoes:
+    for codigo, opcao in MOTIVOS_DECLARACAO_PONTO.items():
+        if codigo == "OUTROS":
+            continue
         mark = "( X )" if opcao == motivo_label else "(  )"
         c.drawString(left, y, f"{mark} {opcao}")
         y -= line_h
@@ -3270,8 +3457,13 @@ def gerar_declaracao_ponto_pdf(agendamento, usuario) -> str:
     outros_label = "( X ) Outros:" if outros_marcado else "(  ) Outros:"
     c.drawString(left, y, outros_label)
     outros_x = left + stringWidth(outros_label, body_font, body_size) + 5
-    c.drawString(outros_x, y, outros_valor)
-    c.line(outros_x, y - 2, right - 7 * mm, y - 2)
+    if outros_valor:
+        for palavras in wrap_words(outros_valor, right - outros_x - 7 * mm):
+            c.drawString(outros_x, y, " ".join(palavras))
+            c.line(outros_x, y - 2, right - 7 * mm, y - 2)
+            y -= leading
+    else:
+        c.line(outros_x, y - 2, right - 7 * mm, y - 2)
 
     y -= 34
     assinatura_servidor = "Assinatura do (a) servidor (a):"
@@ -3280,7 +3472,7 @@ def gerar_declaracao_ponto_pdf(agendamento, usuario) -> str:
     c.line(sig_x, y - 2, right, y - 2)
 
     assinou_servidor = False
-    if deferido and usuario and usuario.id == agendamento.funcionario_id:
+    if deferido and usuario and usuario.id == funcionario_id:
         try:
             assinatura_path = _assinatura_servidor_abs_path(usuario)
             if assinatura_path:
@@ -3298,7 +3490,7 @@ def gerar_declaracao_ponto_pdf(agendamento, usuario) -> str:
         except Exception:
             current_app.logger.exception(
                 "Falha ao inserir assinatura do servidor na declaracao %s",
-                agendamento.id,
+                funcionario_id,
             )
 
     y -= 42 if assinou_servidor else 34
@@ -3327,13 +3519,12 @@ def gerar_declaracao_ponto_pdf(agendamento, usuario) -> str:
             except Exception:
                 current_app.logger.exception(
                     "Falha ao inserir assinatura da diretora na declaracao %s",
-                    getattr(agendamento, "id", None),
+                    funcionario_id,
                 )
     c.drawString(right + 1, y, ".")
 
     c.showPage()
     c.save()
-    return pdf_path
 
 
 import os
@@ -3415,6 +3606,180 @@ def agendamento_declaracao_ponto(agendamento_id):
     resp.headers["Cache-Control"] = "no-store, max-age=0"
     resp.headers["Pragma"] = "no-cache"
     return resp
+
+
+@app.route("/justificar_ponto", methods=["GET", "POST"])
+@login_required
+def justificar_ponto():
+    dados = request.form if request.method == "POST" else request.args
+    motivo = (dados.get("motivo") or "").strip().upper()
+    if request.method == "GET":
+        if motivo in MOTIVOS_AGENDAMENTO_PONTO:
+            return redirect(url_for("agendar", motivo=motivo))
+        if motivo == "ESQUECIMENTO":
+            return redirect(url_for("relatar_esquecimento"))
+
+    def renderizar(status=200):
+        return render_template(
+            "justificar_ponto.html",
+            motivo=motivo,
+            motivos=MOTIVOS_DECLARACAO_PONTO,
+            motivos_agendamento=MOTIVOS_AGENDAMENTO_PONTO,
+            motivos_novos=MOTIVOS_NOVA_JUSTIFICATIVA,
+        ), status
+
+    if request.method == "GET":
+        return renderizar()
+
+    if motivo not in MOTIVOS_NOVA_JUSTIFICATIVA:
+        abort(400)
+    try:
+        data_inicio = date.fromisoformat(request.form.get("data", ""))
+        data_fim_raw = request.form.get("data_fim", "")
+        data_fim = date.fromisoformat(data_fim_raw) if data_fim_raw else None
+        hora_inicio = _parse_hora_ponto(request.form.get("hora_inicio"))
+        hora_fim = _parse_hora_ponto(request.form.get("hora_fim"))
+        if (data_fim and data_fim < data_inicio) or not hora_inicio or not hora_fim or hora_fim <= hora_inicio:
+            raise ValueError
+    except ValueError:
+        flash("Confira as datas e informe um horário final posterior ao inicial.", "warning")
+        return renderizar(400)
+
+    descricao = " ".join(request.form.get("descricao", "").split())
+    if len(descricao) > 180 or (motivo == "OUTROS" and not descricao):
+        flash("Informe uma descrição de até 180 caracteres. O motivo Outros exige descrição.", "warning")
+        return renderizar(400)
+
+    try:
+        if _claim_form_submission():
+            db.session.add(JustificativaPonto(
+                user_id=current_user.id, motivo=motivo, descricao=descricao or None,
+                data=data_inicio, data_fim=data_fim, hora_inicio=hora_inicio, hora_fim=hora_fim,
+            ))
+            db.session.commit()
+            flash("Justificativa enviada para análise.", "success")
+    except SQLAlchemyError:
+        db.session.rollback()
+        current_app.logger.exception("Falha ao salvar justificativa de ponto")
+        flash("Não foi possível salvar a justificativa. Tente novamente.", "danger")
+        return renderizar(500)
+    return redirect(url_for("minhas_justificativas"), code=303)
+
+
+@app.route("/admin/justificativas-ponto", methods=["GET", "POST"])
+@login_required
+def deferir_justificativas_ponto():
+    if current_user.tipo != "administrador":
+        abort(403)
+    if request.method == "POST":
+        novo_status = request.form.get("status")
+        pedido_id = request.form.get("pedido_id", type=int)
+        if novo_status not in {"deferido", "indeferido"} or not pedido_id:
+            abort(400)
+        pedido = db.session.get(JustificativaPonto, pedido_id)
+        if pedido is None:
+            abort(404)
+        try:
+            alterados = JustificativaPonto.query.filter_by(
+                id=pedido_id, status="em_espera"
+            ).update({
+                "status": novo_status,
+                "decidido_em": datetime.datetime.utcnow(),
+                "decidido_por_id": current_user.id,
+            })
+            db.session.commit()
+        except SQLAlchemyError:
+            db.session.rollback()
+            current_app.logger.exception("Falha ao decidir justificativa de ponto %s", pedido_id)
+            flash("Não foi possível registrar a decisão. Tente novamente.", "danger")
+            return redirect(url_for("deferir_justificativas_ponto"), code=303)
+
+        if alterados:
+            _create_user_notification(
+                pedido.user_id,
+                "Justificativa de ponto deferida" if novo_status == "deferido" else "Justificativa de ponto indeferida",
+                MOTIVOS_NOVA_JUSTIFICATIVA[pedido.motivo],
+                level="success" if novo_status == "deferido" else "danger",
+                url=url_for("minhas_justificativas"),
+                kind=f"justificativa_ponto_{novo_status}",
+                entity_type="justificativa_ponto", entity_id=pedido_id,
+            )
+            flash("Decisão registrada.", "success")
+        else:
+            flash("Esta justificativa já foi analisada.", "warning")
+        return redirect(url_for("deferir_justificativas_ponto"), code=303)
+
+    pedidos = JustificativaPonto.query.options(joinedload(JustificativaPonto.usuario)).filter_by(
+        status="em_espera"
+    ).order_by(JustificativaPonto.solicitado_em, JustificativaPonto.id)
+    return render_template(
+        "deferir_justificativas_ponto.html",
+        pagina=pedidos.paginate(per_page=25, error_out=False),
+        motivos=MOTIVOS_DECLARACAO_PONTO,
+        formatar_datahora_brasil=formatar_datahora_brasil,
+    )
+
+
+def _send_declaracao_ponto_pdf(nome, usuario, data_inicio, data_fim, motivo, **opcoes):
+    arquivo = BytesIO()
+    _render_declaracao_ponto(
+        arquivo, usuario, data_inicio, data_fim, MOTIVOS_DECLARACAO_PONTO[motivo], **opcoes
+    )
+    arquivo.seek(0)
+    resposta = send_file(arquivo, mimetype="application/pdf", download_name=nome)
+    resposta.headers["Cache-Control"] = "private, no-store"
+    return resposta
+
+
+@app.route("/justificativas-ponto/<int:pedido_id>/declaracao")
+@login_required
+def justificativa_ponto_declaracao(pedido_id):
+    pedido = JustificativaPonto.query.get_or_404(pedido_id)
+    if current_user.tipo != "administrador" and pedido.user_id != current_user.id:
+        abort(403)
+    if pedido.status != "deferido":
+        abort(404)
+    return _send_declaracao_ponto_pdf(
+        f"declaracao_justificativa_{pedido.id}.pdf", pedido.usuario, pedido.data, pedido.data_fim,
+        pedido.motivo, horario=f"{pedido.hora_inicio:%H:%M} às {pedido.hora_fim:%H:%M}",
+        outros_texto=pedido.descricao if pedido.motivo == "OUTROS" else "",
+        deferido=True, funcionario_id=pedido.user_id,
+    )
+
+
+_MARCACOES_ESQUECIMENTO = {
+    "hora_primeira_entrada": "1ª entrada",
+    "hora_primeira_saida": "1ª saída",
+    "hora_segunda_entrada": "2ª entrada",
+    "hora_segunda_saida": "2ª saída",
+}
+
+
+def _parse_hora_ponto(hora):
+    if not hora:
+        return None
+    if not re.fullmatch(r"[0-9]{2}:[0-9]{2}", hora):
+        raise ValueError("Horário inválido")
+    return datetime.time.fromisoformat(hora)
+
+
+@app.route("/esquecimentos-ponto/<int:esquecimento_id>/declaracao")
+@login_required
+def esquecimento_ponto_declaracao(esquecimento_id):
+    registro = EsquecimentoPonto.query.get_or_404(esquecimento_id)
+    if current_user.tipo != "administrador" and registro.user_id != current_user.id:
+        abort(403)
+    marcacoes = [
+        f"{rotulo} às {hora:%H:%M}"
+        for campo, rotulo in _MARCACOES_ESQUECIMENTO.items()
+        if (hora := getattr(registro, campo)) is not None
+    ]
+    if not marcacoes:
+        abort(404)
+    return _send_declaracao_ponto_pdf(
+        f"declaracao_esquecimento_{registro.id}.pdf", registro.usuario, registro.data_esquecimento,
+        None, "ESQUECIMENTO", horario="; ".join(marcacoes), sem_deferimento=True,
+    )
 
 
 # ===========================================
@@ -5214,48 +5579,42 @@ def delete_agendamento(id):
 @login_required
 def relatar_esquecimento():
     if request.method == "POST":
-        data_esquecimento = request.form.get("data_esquecimento")
-        hora_primeira_entrada = request.form.get("hora_primeira_entrada") or None
-        hora_primeira_saida = request.form.get("hora_primeira_saida") or None
-        hora_segunda_entrada = request.form.get("hora_segunda_entrada") or None
-        hora_segunda_saida = request.form.get("hora_segunda_saida") or None
-
-        if not any(
-            [
-                hora_primeira_entrada,
-                hora_primeira_saida,
-                hora_segunda_entrada,
-                hora_segunda_saida,
-            ]
-        ):
+        try:
+            nova_data = date.fromisoformat(request.form.get("data_esquecimento", ""))
+            marcacoes = {
+                campo: _parse_hora_ponto(request.form.get(campo))
+                for campo in _MARCACOES_ESQUECIMENTO
+            }
+        except ValueError:
+            flash("Informe uma data e horários válidos.", "danger")
+            return redirect(url_for("relatar_esquecimento"), code=303)
+        if not any(marcacoes.values()):
             flash("Você deve preencher ao menos um campo de horário.", "danger")
-            return redirect(url_for("relatar_esquecimento"))
-
-        motivo = request.form.get("motivo") or None
-
-        nova_data = datetime.datetime.strptime(data_esquecimento, "%Y-%m-%d").date()
+            return redirect(url_for("relatar_esquecimento"), code=303)
 
         novo_esquecimento = EsquecimentoPonto(
             user_id=current_user.id,
             nome=current_user.nome,
             registro=current_user.registro,
             data_esquecimento=nova_data,
-            hora_primeira_entrada=hora_primeira_entrada,
-            hora_primeira_saida=hora_primeira_saida,
-            hora_segunda_entrada=hora_segunda_entrada,
-            hora_segunda_saida=hora_segunda_saida,
-            motivo=motivo,
+            motivo=request.form.get("motivo") or None,
+            **marcacoes,
         )
 
         try:
+            if not _claim_form_submission():
+                return redirect(url_for("minhas_justificativas"), code=303)
+
             db.session.add(novo_esquecimento)
             db.session.commit()
-            flash("Registro de esquecimento enviado com sucesso!", "success")
-        except Exception as e:
+            flash("Esquecimento registrado. A declaração já está disponível.", "success")
+        except SQLAlchemyError:
             db.session.rollback()
-            flash(f"Erro ao salvar o registro: {e}", "danger")
+            current_app.logger.exception("Falha ao salvar esquecimento de ponto")
+            flash("Não foi possível salvar o esquecimento. Tente novamente.", "danger")
+            return redirect(url_for("relatar_esquecimento"), code=303)
 
-        return redirect(url_for("relatar_esquecimento"))
+        return redirect(url_for("minhas_justificativas", q=nova_data.isoformat()), code=303)
 
     return render_template("relatar_esquecimento.html")
 
@@ -5415,6 +5774,8 @@ def relatorio_ponto():
                     "tipo_slug": "agendamento",
                     "data": ag.data,
                     "motivo": motivo or "Sem Motivo",
+                    "declaracao_url": url_for("agendamento_declaracao_ponto", agendamento_id=ag.id)
+                    if _agendamento_tem_declaracao_ponto(ag) else None,
                     "horapentrada": "—",
                     "horapsaida": "—",
                     "horasentrada": "—",
@@ -5452,7 +5813,8 @@ def relatorio_ponto():
 
             nome_usuario = (getattr(esc.usuario, "nome", "") or "").strip()
             registro_usuario = (getattr(esc.usuario, "registro", "") or "").strip()
-            motivo = (getattr(esc, "motivo", "") or "").strip()
+            observacao = (esc.motivo or "").strip()
+            motivo = MOTIVOS_DECLARACAO_PONTO["ESQUECIMENTO"]
 
             registros.append(
                 {
@@ -5462,7 +5824,11 @@ def relatorio_ponto():
                     "tipo": "Esquecimento de Ponto",
                     "tipo_slug": "esquecimento",
                     "data": esc.data_esquecimento,
-                    "motivo": motivo or "Sem Motivo",
+                    "motivo": motivo,
+                    "observacao": observacao,
+                    "declaracao_url": url_for("esquecimento_ponto_declaracao", esquecimento_id=esc.id)
+                    if any(getattr(esc, campo) is not None for campo in _MARCACOES_ESQUECIMENTO)
+                    else None,
                     "horapentrada": esc.hora_primeira_entrada or "—",
                     "horapsaida": esc.hora_primeira_saida or "—",
                     "horasentrada": esc.hora_segunda_entrada or "—",
@@ -5472,13 +5838,51 @@ def relatorio_ponto():
                     "_nome_norm": _relatorio_norm_text(nome_usuario),
                     "_registro_key": _relatorio_registro_key(registro_usuario),
                     "_tipo_norm": _relatorio_norm_text("Esquecimento de Ponto"),
-                    "_motivo_norm": _relatorio_norm_text(motivo),
+                    "_motivo_norm": _relatorio_norm_text(f"{motivo} {observacao}"),
                     "_busca_blob": _relatorio_norm_text(
-                        f"{registro_usuario} {nome_usuario} Esquecimento de Ponto {motivo} "
+                        f"{registro_usuario} {nome_usuario} {motivo} {observacao} "
                         f"{esc.data_esquecimento.strftime('%d/%m/%Y') if esc.data_esquecimento else ''}"
                     ),
                 }
             )
+
+        justificativas = (
+            JustificativaPonto.query.join(JustificativaPonto.usuario)
+            .options(joinedload(JustificativaPonto.usuario))
+            .filter(
+                User.ativo.is_(True),
+                JustificativaPonto.status == "deferido",
+                JustificativaPonto.data <= periodo_fim.date(),
+                func.coalesce(JustificativaPonto.data_fim, JustificativaPonto.data) >= periodo_inicio.date(),
+            )
+            .all()
+        )
+        for pedido in justificativas:
+            usuario = pedido.usuario
+            motivo = MOTIVOS_NOVA_JUSTIFICATIVA[pedido.motivo]
+            observacao = pedido.descricao or ""
+            registros.append({
+                "id": pedido.id,
+                "usuario": usuario,
+                "registro": usuario.registro,
+                "tipo": "Justificativa",
+                "tipo_slug": "justificativa",
+                "data": pedido.data,
+                "data_fim": pedido.data_fim,
+                "motivo": motivo,
+                "observacao": observacao,
+                "intervalo": f"{pedido.hora_inicio:%H:%M} às {pedido.hora_fim:%H:%M}",
+                "declaracao_url": url_for("justificativa_ponto_declaracao", pedido_id=pedido.id),
+                "conferido": pedido.conferido,
+                "_nome_norm": _relatorio_norm_text(usuario.nome),
+                "_registro_key": _relatorio_registro_key(usuario.registro),
+                "_tipo_norm": "justificativa",
+                "_motivo_norm": _relatorio_norm_text(f"{motivo} {observacao}"),
+                "_busca_blob": _relatorio_norm_text(
+                    f"{usuario.registro} {usuario.nome} Justificativa {motivo} "
+                    f"{observacao} {pedido.data:%d/%m/%Y}"
+                ),
+            })
 
         # =========================
         # FILTROS OPCIONAIS NO BACKEND
@@ -5603,6 +6007,8 @@ def atualizar_conferido():
         registro = Agendamento.query.get(registro_id)
     elif tipo_norm in ("esquecimento de ponto", "esquecimento", "esquecimento_ponto"):
         registro = EsquecimentoPonto.query.get(registro_id)
+    elif tipo_norm == "justificativa":
+        registro = JustificativaPonto.query.filter_by(id=registro_id, status="deferido").first()
     else:
         return jsonify({"success": False, "error": "Tipo inválido."}), 400
 

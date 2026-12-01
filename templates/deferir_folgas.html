@@ -734,6 +734,9 @@
           <p class="page-header-subtitle">
             Solicitações por cargo, em ordem de chegada.
           </p>
+          {% if administrador %}
+            <a href="{{ url_for('deferir_justificativas_ponto') }}">Analisar justificativas de ponto</a>
+          {% endif %}
         </div>
       </div>
 

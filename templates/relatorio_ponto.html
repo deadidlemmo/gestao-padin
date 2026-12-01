@@ -1091,7 +1091,6 @@
                   {% set data_formatada = item.data.strftime('%d/%m/%Y') if item.data else 'Sem Data' %}
                   {% set data_iso = item.data.strftime('%Y-%m-%d') if item.data else '' %}
                   {% set motivo_texto = item.motivo if item.motivo else 'Sem Motivo' %}
-                  {% set motivo_codigo = (motivo_texto|string)|trim|upper %}
                   {% set tipo_slug = item.tipo_slug if item.tipo_slug is defined else ('agendamento' if item.tipo == 'Agendamento' else 'esquecimento') %}
 
                   {% if item.usuario %}
@@ -1136,7 +1135,7 @@
                     data-nome="{{ nome_usuario|lower }}"
                     data-data="{{ data_iso }}"
                     data-motivo="{{ motivo_texto|lower }}"
-                    data-busca="{{ (item.registro ~ ' ' ~ nome_usuario ~ ' ' ~ item.tipo ~ ' ' ~ motivo_texto ~ ' ' ~ data_formatada)|lower }}"
+                    data-busca="{{ (item.registro ~ ' ' ~ nome_usuario ~ ' ' ~ item.tipo ~ ' ' ~ motivo_texto ~ ' ' ~ (item.observacao or '') ~ ' ' ~ data_formatada)|lower }}"
                     class="ponto-row {% if item.conferido %}conferido{% endif %}"
                   >
                     <td class="col-registro">{{ item.registro }}</td>
@@ -1165,25 +1164,24 @@
 
                     <td class="col-tipo">
                       <span class="tipo-badge {{ tipo_slug }}">
-                        {% if item.tipo == 'Agendamento' %}
-                          Agendamento
-                        {% else %}
-                          Esquecimento
-                        {% endif %}
+                        {{ 'Esquecimento' if tipo_slug == 'esquecimento' else item.tipo }}
                       </span>
                     </td>
 
-                    <td class="col-data">{{ data_formatada }}</td>
-                    <td class="col-motivo">{{ motivo_texto }}</td>
+                    <td class="col-data">{{ data_formatada }}{% if item.data_fim and item.data_fim != item.data %} a {{ item.data_fim.strftime('%d/%m/%Y') }}{% endif %}</td>
+                    <td class="col-motivo">
+                      {{ motivo_texto }}
+                      {% if item.observacao %}<div>{{ item.observacao }}</div>{% endif %}
+                    </td>
 
                     <td class="col-declaracao">
-                      {% if tipo_slug == 'agendamento' and motivo_codigo not in ['FS', 'LM'] %}
+                      {% if item.declaracao_url %}
                         <a
                           class="declaracao-link"
-                          href="{{ url_for('agendamento_declaracao_ponto', agendamento_id=item.id) }}"
+                          href="{{ item.declaracao_url }}"
                           target="_blank"
                           rel="noopener"
-                          title="Abrir declaração institucional"
+                          title="{{ 'Abrir declaração sem assinatura da chefia' if tipo_slug == 'esquecimento' else 'Abrir declaração institucional' }}"
                         >
                           <i class="fa-solid fa-file-signature" aria-hidden="true"></i>
                           <span>Declaração</span>
@@ -1198,6 +1196,8 @@
                       <td class="col-hora">{{ item.horapsaida }}</td>
                       <td class="col-hora">{{ item.horasentrada }}</td>
                       <td class="col-hora">{{ item.horassaida }}</td>
+                    {% elif item.intervalo %}
+                      <td class="col-hora" colspan="4">{{ item.intervalo }}</td>
                     {% else %}
                       <td class="col-hora">—</td>
                       <td class="col-hora">—</td>

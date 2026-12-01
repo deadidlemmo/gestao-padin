@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block title %}Justificar Ponto{% endblock %}
+{% block styles %}
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/justificativas-ponto.css') }}">
+{% endblock %}
+{% block content %}
+  <div class="jp-page">
+    <header class="jp-header">
+      <h1>Justificar Ponto</h1>
+      <a class="jp-button secondary" href="{{ url_for('minhas_justificativas') }}">
+        <i class="fas fa-list" aria-hidden="true"></i> Minhas justificativas
+      </a>
+    </header>
+    <form method="get" class="jp-picker" action="{{ url_for('justificar_ponto') }}">
+      <label for="motivo">Motivo da justificativa</label>
+      <div class="jp-actions">
+        <select id="motivo" name="motivo" required>
+          <option value="">Selecione o motivo</option>
+          {% for codigo, rotulo in motivos.items() %}
+            <option value="{{ codigo }}"{% if codigo == motivo %} selected{% endif %}>{{ rotulo }}</option>
+          {% endfor %}
+          <optgroup label="Outros registros">
+            {% for codigo, rotulo in motivos_agendamento.items() if codigo not in motivos %}
+              <option value="{{ codigo }}">{{ rotulo }}</option>
+            {% endfor %}
+          </optgroup>
+        </select>
+        <button class="jp-button" type="submit">Continuar</button>
+      </div>
+    </form>
+    {% if motivo in motivos_novos %}
+      <form class="jp-details" method="post" action="{{ url_for('justificar_ponto') }}">
+        <h2>{{ motivos_novos[motivo] }}</h2>
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <input type="hidden" name="submission_token" value="{{ submission_token() }}">
+        <input type="hidden" name="motivo" value="{{ motivo }}">
+        <div class="jp-grid">
+          <label for="data">Data inicial
+            <input id="data" name="data" type="date" required value="{{ request.form.get('data', '') }}">
+          </label>
+          <label for="data_fim">Data final (se houver período)
+            <input id="data_fim" name="data_fim" type="date" value="{{ request.form.get('data_fim', '') }}">
+          </label>
+          <label for="hora_inicio">Horário inicial
+            <input id="hora_inicio" name="hora_inicio" type="time" required value="{{ request.form.get('hora_inicio', '') }}">
+          </label>
+          <label for="hora_fim">Horário final
+            <input id="hora_fim" name="hora_fim" type="time" required value="{{ request.form.get('hora_fim', '') }}">
+          </label>
+        </div>
+        <label for="descricao">{{ 'Descrição do motivo' if motivo == 'OUTROS' else 'Observação (opcional)' }}</label>
+        <textarea id="descricao" name="descricao" maxlength="180" rows="2"{% if motivo == 'OUTROS' %} required{% endif %}>{{ request.form.get('descricao', '') }}</textarea>
+        <button class="jp-button" type="submit"><i class="fas fa-paper-plane" aria-hidden="true"></i> Enviar para análise</button>
+      </form>
+    {% endif %}
+  </div>
+{% endblock %}

@@ -1173,12 +1173,12 @@
                 <a
                   href="{{ url_for('minhas_justificativas') }}"
                   class="card"
-                  aria-label="Meus Agendamentos"
+                  aria-label="Minhas Justificativas"
                 >
                   <span class="card-main-icon" aria-hidden="true"
                     ><i class="fas fa-clipboard-list"></i
                   ></span>
-                  <div class="card-title">Meus Agendamentos</div>
+                  <div class="card-title">Minhas Justificativas</div>
                   <div class="card-subtitle">
                     <span class="desktop-only"
                       >Acompanhe o status das suas solicitações.</span
@@ -1189,10 +1189,10 @@
                 <button
                   type="button"
                   class="card-info-btn"
-                  aria-label="Mais informações sobre Meus Agendamentos"
-                  data-info-title="Meus Agendamentos"
+                  aria-label="Mais informações sobre Minhas Justificativas"
+                  data-info-title="Minhas Justificativas"
                   data-info-icon="fas fa-clipboard-list"
-                  data-info-text="Aqui você pode consultar os agendamentos que já fez, acompanhar o andamento de cada solicitação, acessar o protocolo disponível e indicar um substituto para o dia da folga, quando necessário."
+                  data-info-text="Consulte suas solicitações, acompanhe as decisões e baixe as declarações disponíveis."
                 >
                   <i class="fas fa-info"></i>
                 </button>
@@ -1200,17 +1200,17 @@
 
               <div class="card-shell">
                 <a
-                  href="{{ url_for('agendar') }}"
+                  href="{{ url_for('justificar_ponto') }}"
                   class="card"
-                  aria-label="Agendar Folga"
+                  aria-label="Justificar Ponto"
                 >
                   <span class="card-main-icon" aria-hidden="true"
                     ><i class="fas fa-calendar-plus"></i
                   ></span>
-                  <div class="card-title">Agendar Folga</div>
+                  <div class="card-title">Justificar Ponto</div>
                   <div class="card-subtitle">
                     <span class="desktop-only"
-                      >Solicite folgas e comunique ausências.</span
+                      >Folgas, esquecimentos e outras justificativas.</span
                     >
                     <span class="mobile-only">Nova solicitação.</span>
                   </div>
@@ -1218,39 +1218,10 @@
                 <button
                   type="button"
                   class="card-info-btn"
-                  aria-label="Mais informações sobre Agendar Folga"
-                  data-info-title="Agendar Folga"
+                  aria-label="Mais informações sobre Justificar Ponto"
+                  data-info-title="Justificar Ponto"
                   data-info-icon="fas fa-calendar-plus"
-                  data-info-text="Aqui você pode solicitar a folga para a data desejada, preencher as informações necessárias e enviar o pedido para análise. O sistema confere automaticamente as informações da solicitação, e o protocolo é enviado para o seu e-mail cadastrado."
-                >
-                  <i class="fas fa-info"></i>
-                </button>
-              </div>
-
-              <div class="card-shell">
-                <a
-                  href="{{ url_for('relatar_esquecimento') }}"
-                  class="card"
-                  aria-label="Relatar Esquecimento"
-                >
-                  <span class="card-main-icon" aria-hidden="true"
-                    ><i class="fas fa-stopwatch"></i
-                  ></span>
-                  <div class="card-title">Ausencias e Esquecimentos</div>
-                  <div class="card-subtitle">
-                    <span class="desktop-only"
-                      >Informe registros de ponto não batidos</span
-                    >
-                    <span class="mobile-only">Ajuste de ponto.</span>
-                  </div>
-                </a>
-                <button
-                  type="button"
-                  class="card-info-btn"
-                  aria-label="Mais informações sobre Ausencias e Esquecimentos"
-                  data-info-title="Ausencias e Esquecimentos"
-                  data-info-icon="fas fa-stopwatch"
-                  data-info-text="Aqui você pode registrar esquecimentos de ponto ou outras situações em que a marcação não foi realizada corretamente, como falha no equipamento, convocação ou outro motivo. Informe os horários e a justificativa para deixar tudo registrado no sistema."
+                  data-info-text="Solicite folgas, relate esquecimentos e envie os demais motivos da declaração de ponto."
                 >
                   <i class="fas fa-info"></i>
                 </button>

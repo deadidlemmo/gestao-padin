@@ -566,23 +566,18 @@
           <i class="fas fa-clock"></i>
         </div>
         <div class="page-header-content">
-          <p class="page-header-title">Relatar Esquecimento e Ausência de Marcação</p>
-          <p class="page-header-subtitle">
-            Informe o dia e os horários em que esqueceu de registrar o ponto.
-          </p>
+          <p class="page-header-title">Esquecimento da Marcação</p>
+          <a href="{{ url_for('justificar_ponto') }}">Todos os motivos</a>
         </div>
       </div>
 
       <!-- Card do formulário -->
       <div class="form-card">
         <h1><i class="fas fa-edit"></i> Novo registro</h1>
-        <p class="form-description">
-          Preencha os campos abaixo com atenção. Pelo menos um horário precisa ser informado
-          para que o registro seja enviado à secretaria.
-        </p>
 
         <form action="{{ url_for('relatar_esquecimento') }}" method="POST" onsubmit="return validateForm(event)">
           <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <input type="hidden" name="submission_token" value="{{ submission_token() }}">
 
           <div class="form-grid">
             <div class="input-group full-width">

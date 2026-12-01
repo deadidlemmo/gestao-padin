@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}Agendar Folga{% endblock %}
+{% block title %}Justificar Ponto | Folgas e Ausências{% endblock %}
 
 {% block body_class %}page-agendar{% endblock %}
 
@@ -2096,7 +2096,8 @@
             <i class="fas fa-calendar-day"></i>
           </div>
           <div class="page-header-content">
-            <p class="page-header-title">Agendar Folga</p>
+            <p class="page-header-title">Folgas e Ausências</p>
+            <a href="{{ url_for('justificar_ponto') }}">Todos os motivos</a>
             <p class="page-header-subtitle">
               Selecione o motivo e informe as datas necessárias para registrar
               sua solicitação.
@@ -2157,13 +2158,10 @@
                   required
                   onchange="toggleMotivoFields()"
                 >
-                  <option value="AB">Abonada (AB)</option>
-                  <option value="BH">Banco de Horas (BH)</option>
-                  <option value="DL">Dispensa Legal (DL)</option>
-                  <option value="DS">Doação de Sangue (DS)</option>
-                  <option value="TRE">TRE (TRE)</option>
-                  <option value="LM">Licença Médica (LM)</option>
-                  <option value="FS">Falta Simples (FS)</option>
+                  {% set escolhido = request.values.get('motivo', '')|upper %}
+                  {% for codigo, rotulo in [('AB', 'Abonada'), ('BH', 'Banco de Horas'), ('DL', 'Dispensa Legal'), ('DS', 'Doação de Sangue'), ('TRE', 'TRE'), ('LM', 'Licença Médica'), ('FS', 'Falta Simples')] %}
+                    <option value="{{ codigo }}"{% if escolhido == codigo %} selected{% endif %}>{{ rotulo }} ({{ codigo }})</option>
+                  {% endfor %}
                 </select>
               </div>
 
