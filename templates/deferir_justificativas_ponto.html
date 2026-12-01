@@ -18,7 +18,7 @@
             <div>
               <strong>{{ pedido.usuario.nome }} · RF {{ pedido.usuario.registro }}</strong>
               <h2>{{ motivos[pedido.motivo] }}</h2>
-              <div>{{ pedido.data.strftime('%d/%m/%Y') }}{% if pedido.data_fim and pedido.data_fim != pedido.data %} a {{ pedido.data_fim.strftime('%d/%m/%Y') }}{% endif %} · {{ pedido.hora_inicio.strftime('%H:%M') }} às {{ pedido.hora_fim.strftime('%H:%M') }}</div>
+              <div>{{ pedido.data.strftime('%d/%m/%Y') }}{% if pedido.data_fim and pedido.data_fim != pedido.data %} a {{ pedido.data_fim.strftime('%d/%m/%Y') }}{% endif %}{% if pedido.intervalo %} · {{ pedido.intervalo }}{% endif %}</div>
               <div class="jp-muted">Enviado em {{ formatar_datahora_brasil(pedido.solicitado_em) }}</div>
               {% if pedido.descricao %}<p>{{ pedido.descricao }}</p>{% endif %}
             </div>

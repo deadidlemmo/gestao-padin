@@ -695,6 +695,12 @@ class JustificativaPonto(db.Model):
         CheckConstraint("hora_fim > hora_inicio", name="ck_just_ponto_horario"),
     )
 
+    @property
+    def intervalo(self):
+        if self.hora_inicio is not None and self.hora_fim is not None:
+            return f"{self.hora_inicio:%H:%M} às {self.hora_fim:%H:%M}"
+        return ""
+
 
 class TRE(db.Model):
     __tablename__ = "tre"
@@ -3741,7 +3747,7 @@ def justificativa_ponto_declaracao(pedido_id):
         abort(404)
     return _send_declaracao_ponto_pdf(
         f"declaracao_justificativa_{pedido.id}.pdf", pedido.usuario, pedido.data, pedido.data_fim,
-        pedido.motivo, horario=f"{pedido.hora_inicio:%H:%M} às {pedido.hora_fim:%H:%M}",
+        pedido.motivo, horario=pedido.intervalo or "................................",
         outros_texto=pedido.descricao if pedido.motivo == "OUTROS" else "",
         deferido=True, funcionario_id=pedido.user_id,
     )
@@ -5871,7 +5877,7 @@ def relatorio_ponto():
                 "data_fim": pedido.data_fim,
                 "motivo": motivo,
                 "observacao": observacao,
-                "intervalo": f"{pedido.hora_inicio:%H:%M} às {pedido.hora_fim:%H:%M}",
+                "intervalo": pedido.intervalo,
                 "declaracao_url": url_for("justificativa_ponto_declaracao", pedido_id=pedido.id),
                 "conferido": pedido.conferido,
                 "_nome_norm": _relatorio_norm_text(usuario.nome),
