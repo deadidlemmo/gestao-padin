@@ -170,6 +170,8 @@
     .pagination a, .history-filter{ border:1px solid #1165bd; background:#fff; color:#07549e; padding:6px 10px; border-radius:6px; cursor:pointer; font:inherit; text-decoration:none; }
     .pagination a:hover, .history-filter:hover{ background:#07549e; color:#fff; }
     .pagination span{ font-size:.85rem; color:#555; }
+    .ponto-navegacao{ display:flex; justify-content:flex-end; margin:0 0 12px; }
+    .ponto-navegacao a{ display:inline-flex; align-items:center; gap:7px; min-height:38px; padding:6px 10px; font-weight:700; }
 
     /* Modal (base) */
     .modal{ display:none; position:fixed; z-index:1000; inset:0; background:rgba(0,0,0,.55); justify-content:center; align-items:center; padding:10px; }
@@ -400,9 +402,12 @@
         <div class="page-header-icon"><i class="fas fa-calendar-check"></i></div>
         <div class="page-header-content">
           <p class="page-header-title">Minhas Justificativas</p>
-          <a href="{{ url_for('justificar_ponto') }}">Nova justificativa</a>
         </div>
       </div>
+
+      <nav class="ponto-navegacao" aria-label="Ações de justificativa">
+        <a class="history-filter" href="{{ url_for('justificar_ponto') }}"><i class="fas fa-plus" aria-hidden="true"></i> Nova justificativa</a>
+      </nav>
 
       <!-- Card principal -->
       <div class="agenda-card">
@@ -461,14 +466,7 @@
                 {% set mkey = (mraw|string)|trim|upper %}
                 {% set sub_nome = (ag.nome_substituto or '')|string|trim %}
                 {% set motivo_label = rotulos.get(mkey, ag.motivo or 'Não informado') %}
-                {% set declaracao_url = '' %}
-                {% if ag.tipo == 'agendamento' and s in ['em_espera', 'pendente', 'deferido'] and mkey not in ['FS', 'LM'] %}
-                  {% set declaracao_url = url_for('agendamento_declaracao_ponto', agendamento_id=ag.id) %}
-                {% elif ag.tipo == 'justificativa' and s == 'deferido' %}
-                  {% set declaracao_url = url_for('justificativa_ponto_declaracao', pedido_id=ag.id) %}
-                {% elif ag.tipo == 'esquecimento' and ag.tem_horario and s == 'deferido' %}
-                  {% set declaracao_url = url_for('esquecimento_ponto_declaracao', esquecimento_id=ag.id) %}
-                {% endif %}
+                {% set declaracao_url = declaracao_url_historico(ag) %}
                 <tr data-status="{{ s }}">
                   <td>{{ ag.data.strftime('%d/%m/%Y') }}{% if ag.tipo == 'justificativa' and ag.data_fim and ag.data_fim != ag.data %} a {{ ag.data_fim.strftime('%d/%m/%Y') }}{% endif %}</td>
 
@@ -532,10 +530,13 @@
                   </td>
 
                   <td>
-                    {% if ag.tipo == 'agendamento' and s in ['em_espera', 'pendente'] %}
-                      <a href="javascript:void(0);" class="delete-btn" onclick="confirmDelete({{ ag.id }})" title="Excluir agendamento">
-                        <i class="fas fa-times"></i>
-                      </a>
+                    {% if ag.tipo in ['agendamento', 'justificativa'] and s in ['em_espera', 'pendente'] %}
+                      <button type="button" class="delete-btn"
+                              data-url="{{ url_for('delete_agendamento', tipo=ag.tipo, id=ag.id) }}"
+                              data-lote="{{ '1' if ag.motivo == 'LM' and ag.lote_id else '0' }}"
+                              onclick="confirmDelete(this)" title="Cancelar solicitação" aria-label="Cancelar solicitação">
+                        <i class="fas fa-times" aria-hidden="true"></i>
+                      </button>
                     {% else %}
                       <span style="font-size:.8rem; color:#6b7280;">—</span>
                     {% endif %}
@@ -569,12 +570,12 @@
   <!-- Modal de Confirmação (Excluir) -->
   <div id="confirmModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
     <div class="modal-content">
-      <h2 id="confirmTitle">Excluir agendamento</h2>
-      <p>Você tem certeza de que deseja excluir este agendamento?</p>
+      <h2 id="confirmTitle">Cancelar solicitação</h2>
+      <p id="confirmDeleteDescription">Deseja cancelar esta solicitação?</p>
       <form id="confirmDeleteForm" action="" method="POST">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-        <button id="confirmDeleteBtn" class="btn btn-danger">Sim, excluir</button>
-        <button id="cancelDeleteBtn" type="button" class="btn btn-secondary">Cancelar</button>
+        <button id="confirmDeleteBtn" type="submit" class="btn btn-danger">Cancelar solicitação</button>
+        <button id="cancelDeleteBtn" type="button" class="btn btn-secondary">Voltar</button>
       </form>
     </div>
   </div>
@@ -649,23 +650,29 @@
     // Modal de exclusão
     // =========================
     document.addEventListener('DOMContentLoaded', () => {
-      let agendamentoIdToDelete = null;
       const modal = document.getElementById('confirmModal');
+      const form = document.getElementById('confirmDeleteForm');
       const confirmBtn = document.getElementById('confirmDeleteBtn');
       const cancelBtn = document.getElementById('cancelDeleteBtn');
 
-      window.confirmDelete = function (id) {
-        agendamentoIdToDelete = id;
-        document.getElementById('confirmDeleteForm').action = '/delete_agendamento/' + id;
+      window.confirmDelete = function (button) {
+        form.action = button.dataset.url;
+        document.getElementById('confirmDeleteDescription').textContent = button.dataset.lote === '1'
+          ? 'Deseja cancelar a licença médica de todo o período?'
+          : 'Deseja cancelar esta solicitação?';
         modal.style.display = 'flex';
+        cancelBtn.focus();
       };
 
-      confirmBtn?.addEventListener('click', (e) => {
-        e.preventDefault();
-        if (agendamentoIdToDelete) document.getElementById('confirmDeleteForm').submit();
+      form.addEventListener('submit', (e) => {
+        if (confirmBtn.disabled) e.preventDefault();
+        confirmBtn.disabled = true;
       });
-      cancelBtn?.addEventListener('click', () => modal.style.display = 'none');
-      window.addEventListener('pageshow', () => { modal.style.display = 'none'; agendamentoIdToDelete = null; });
+      cancelBtn.addEventListener('click', () => modal.style.display = 'none');
+      window.addEventListener('pageshow', () => {
+        modal.style.display = 'none';
+        confirmBtn.disabled = false;
+      });
     });
 
     // =========================================================

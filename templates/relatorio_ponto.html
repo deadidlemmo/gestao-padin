@@ -4,6 +4,9 @@
 
 {% block styles %}
   <style>
+    .filter-form .incluir-espera{ display:flex; align-items:center; justify-content:flex-start; gap:8px; margin-top:10px; font-size:.875rem; }
+    .filter-form .incluir-espera input{ margin:0; }
+    .ponto-em-espera{ display:block; margin-top:4px; color:#854005; font-size:.75rem; font-weight:700; }
     :root{
       --primary:#0d6efd;
       --primary-dark:#0b5ed7;
@@ -913,6 +916,10 @@
               <i class="fa-solid fa-filter"></i> Filtrar período
             </button>
           </div>
+          <label class="incluir-espera">
+            <input type="checkbox" name="incluir_em_espera" value="1" {% if incluir_em_espera %}checked{% endif %}>
+            Incluir pedidos em espera
+          </label>
         </form>
       </section>
 
@@ -1171,6 +1178,7 @@
                     <td class="col-data">{{ data_formatada }}{% if item.data_fim and item.data_fim != item.data %} a {{ item.data_fim.strftime('%d/%m/%Y') }}{% endif %}</td>
                     <td class="col-motivo">
                       {{ motivo_texto }}
+                      {% if item.em_espera %}<span class="ponto-em-espera">Em espera</span>{% endif %}
                       {% if item.observacao %}<div>{{ item.observacao }}</div>{% endif %}
                     </td>
 
@@ -1181,7 +1189,7 @@
                           href="{{ item.declaracao_url }}"
                           target="_blank"
                           rel="noopener"
-                          title="{{ 'Abrir declaração sem assinatura da chefia' if tipo_slug == 'esquecimento' else 'Abrir declaração institucional' }}"
+                          title="{{ 'Abrir declaração sem assinatura da chefia' if item.em_espera or tipo_slug == 'esquecimento' else 'Abrir declaração institucional' }}"
                         >
                           <i class="fa-solid fa-file-signature" aria-hidden="true"></i>
                           <span>Declaração</span>
@@ -1206,6 +1214,9 @@
                     {% endif %}
 
                     <td class="col-conferido">
+                      {% if item.em_espera %}
+                        <span aria-label="Conferência indisponível antes do deferimento">—</span>
+                      {% else %}
                       <div class="conferencia-box">
                         <button
                           type="button"
@@ -1217,6 +1228,7 @@
                           <i class="fa-solid fa-check"></i>
                         </button>
                       </div>
+                      {% endif %}
                     </td>
                   </tr>
                   {% endfor %}
@@ -1605,7 +1617,7 @@
 
       tbody.addEventListener("click", function (event) {
         const cell = event.target.closest("td.col-conferido");
-        if (!cell || !tbody.contains(cell)) return;
+        if (!cell || !tbody.contains(cell) || !cell.querySelector(".check-toggle")) return;
 
         event.preventDefault();
         event.stopPropagation();

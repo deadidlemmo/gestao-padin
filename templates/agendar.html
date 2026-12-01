@@ -116,15 +116,18 @@
               "Sua Falta Simples foi registrada com sucesso como sinalização. Nesse caso, o deferimento serve apenas para o administrador indicar que visualizou o registro.",
             kind: "sinalizacao",
           },
+          ESQUECIMENTO: {
+            overlayTitle: "Esquecimento deferido automaticamente",
+            overlayText: "A declaração já está disponível em Minhas Justificativas.",
+          },
         };
 
         return (
           map[key] || {
-            short: key || "Agendamento",
-            title: "Agendamento registrado",
-            overlayTitle: "Registro concluído",
-            overlayText:
-              "Sua solicitação foi registrada com sucesso no sistema.",
+            short: "Justificativa",
+            title: "Justificativa enviada",
+            overlayTitle: "Justificativa enviada",
+            overlayText: "Sua justificativa foi registrada com sucesso e encaminhada para análise.",
             kind: "geral",
           }
         );
@@ -353,7 +356,7 @@
         if (state === "loading") {
           updateMobileOverlayText(
             "Enviando sua solicitação",
-            "Estamos registrando sua folga no sistema.",
+            "Estamos registrando sua solicitação no sistema.",
           );
         } else if (state === "success") {
           var motivoMeta = getMotivoMeta(getLastMotivoSelection());
@@ -665,6 +668,13 @@
         }
       }
 
+      function prepararEnvioValido(motivo) {
+        saveLastMotivoSelection(motivo);
+        startMobileSubmitFlow();
+        setSubmitLoading(true);
+        return true;
+      }
+
       function validateForm(event) {
         var motivo = document.getElementById("motivo")?.value || "";
         var tipoFolgaField = document.getElementById("tipo_folga");
@@ -683,7 +693,7 @@
             event?.preventDefault();
             return false;
           }
-          return true;
+          return prepararEnvioValido(motivo);
         }
 
         if (motivo === "LM") {
@@ -710,10 +720,7 @@
           }
 
           if (dataFolgaInput) dataFolgaInput.value = dtIni;
-          saveLastMotivoSelection(motivo);
-          startMobileSubmitFlow();
-          setSubmitLoading(true);
-          return true;
+          return prepararEnvioValido(motivo);
         }
 
         if (motivo === "BH") {
@@ -771,10 +778,7 @@
             }
           }
 
-          saveLastMotivoSelection(motivo);
-          startMobileSubmitFlow();
-          setSubmitLoading(true);
-          return true;
+          return prepararEnvioValido(motivo);
         }
 
         if (!dataFolgaInput || !dataFolgaInput.value) {
@@ -783,10 +787,7 @@
           return false;
         }
 
-        saveLastMotivoSelection(motivo);
-        startMobileSubmitFlow();
-        setSubmitLoading(true);
-        return true;
+        return prepararEnvioValido(motivo);
       }
 
       window.addEventListener("load", function () {
@@ -807,6 +808,13 @@
 
 {% block styles %}
     <style>
+      .ponto-navegacao { display:flex; justify-content:flex-end; margin:0 0 12px; }
+      .ponto-navegacao a {
+        display:inline-flex; align-items:center; gap:7px; min-height:38px; padding:6px 10px;
+        border:1px solid #b9d6fb; border-radius:6px; background:#fff; color:#07549e;
+        font-size:.9rem; font-weight:700; text-decoration:none;
+      }
+      .ponto-navegacao a:hover { background:#edf5ff; }
       #agendarForm [hidden], #info_agendamento[hidden] { display: none !important; }
       #agendarForm .marcacoes-ponto {
         min-width: 0;
@@ -2090,7 +2098,9 @@
         >
           {% with messages = get_flashed_messages(with_categories=true) %} {% if
           messages %} {% for category, message in messages %} {% set flash_cat =
-          category %} {% if flash_cat == 'error' %} {% set flash_cat = 'danger'
+          category %} {% if category in ['justificativa_enviada', 'esquecimento_deferido'] %}
+          {% set flash_cat = 'success' %}
+          {% elif flash_cat == 'error' %} {% set flash_cat = 'danger'
           %} {% elif flash_cat == 'message' %} {% set flash_cat = 'info' %} {%
           endif %}
 
@@ -2115,7 +2125,9 @@
 
             <div class="flash-body">
               <div class="flash-title">
-                {% if flash_cat == 'success' %} Agendamento enviado {% elif
+                {% if category == 'justificativa_enviada' %} Justificativa enviada
+                {% elif category == 'esquecimento_deferido' %} Esquecimento deferido automaticamente
+                {% elif flash_cat == 'success' %} Agendamento enviado {% elif
                 flash_cat == 'danger' %} Não foi possível concluir {% elif
                 flash_cat == 'warning' %} Atenção {% else %} Informação {% endif
                 %}
@@ -2142,9 +2154,12 @@
           </div>
           <div class="page-header-content">
             <p class="page-header-title">Justificar Ponto</p>
-            <a href="{{ url_for('minhas_justificativas') }}">Minhas Justificativas</a>
           </div>
         </div>
+
+        <nav class="ponto-navegacao" aria-label="Ações de justificativa">
+          <a href="{{ url_for('minhas_justificativas') }}"><i class="fas fa-clipboard-list" aria-hidden="true"></i> Minhas Justificativas</a>
+        </nav>
 
         <div class="card-agendar">
           <div class="card-agendar-header">
@@ -2160,7 +2175,7 @@
             <input type="hidden" name="submission_token" value="{{ submission_token() }}" />
 
             <div class="form-grid">
-              {% set escolhido = request.values.get('motivo', 'AB')|upper %}
+              {% set escolhido = (request.form.get('motivo') if request.method == 'POST' else request.args.get('motivo'))|default('AB', true)|upper %}
               <div class="input-group">
                 <label for="nome"
                   ><i class="fas fa-user"></i> Nome do Funcionário</label
@@ -2241,12 +2256,12 @@
                   <div class="periodo-grid">
                     <div class="input-group">
                       <label for="data_inicio">Data inicial</label>
-                      <input type="date" id="data_inicio" name="data_inicio" />
+                      <input type="date" id="data_inicio" name="data_inicio" value="{{ request.form.get('data_inicio', request.form.get('data', '')) }}" />
                     </div>
 
                     <div class="input-group">
                       <label for="data_fim">Data final</label>
-                      <input type="date" id="data_fim" name="data_fim" />
+                      <input type="date" id="data_fim" name="data_fim" value="{{ request.form.get('data_fim', '') }}" />
                     </div>
                   </div>
 
@@ -2271,7 +2286,7 @@
                   onchange="toggleSubstituto()"
                 >
                   <option value="Não">Não</option>
-                  <option value="Sim">Sim</option>
+                  <option value="Sim"{% if request.form.get('havera_substituicao') == 'Sim' %} selected{% endif %}>Sim</option>
                 </select>
               </div>
 
@@ -2287,6 +2302,7 @@
                   type="text"
                   id="nome_substituto"
                   name="nome_substituto"
+                  value="{{ request.form.get('nome_substituto', '') }}"
                 />
               </div>
 
@@ -2303,6 +2319,7 @@
                   type="date"
                   id="data_referencia"
                   name="data_referencia"
+                  value="{{ request.form.get('data_referencia', '') }}"
                 />
               </div>
 
@@ -2322,7 +2339,7 @@
                       name="quantidade_horas"
                       min="0"
                       placeholder="Horas"
-                      value="0"
+                      value="{{ request.form.get('quantidade_horas', '0') }}"
                     />
                   </div>
 
@@ -2341,7 +2358,7 @@
                       min="0"
                       max="59"
                       placeholder="Minutos"
-                      value="0"
+                      value="{{ request.form.get('quantidade_minutos', '0') }}"
                     />
                   </div>
                 </div>

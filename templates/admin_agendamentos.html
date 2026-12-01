@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}Agendamentos - Administração{% endblock %}
+{% block title %}Gerenciar Justificativas - Administração{% endblock %}
 
 {% block styles %}
   <style>
@@ -685,10 +685,7 @@
           <i class="fas fa-calendar-check"></i>
         </div>
         <div class="page-header-content">
-          <p class="page-header-title">Agendamentos</p>
-          <p class="page-header-subtitle">
-            Visualize, filtre e gerencie os agendamentos registrados pelos servidores da unidade.
-          </p>
+          <h1 class="page-header-title">Gerenciar Justificativas</h1>
         </div>
       </div>
 
@@ -701,9 +698,6 @@
           <i class="fas fa-filter"></i>
           Filtros de pesquisa
         </h2>
-        <p class="content-subtitle">
-          Ajuste os filtros abaixo para localizar rapidamente agendamentos por funcionário, cargo e status.
-        </p>
 
         <div class="filters">
           <form id="filterForm" class="filter-form" onsubmit="return false;">
@@ -719,6 +713,7 @@
                 <option value="deferido">Deferido</option>
                 <option value="em_espera">Em espera</option>
                 <option value="indeferido">Indeferido</option>
+                <option value="registrado">Registrado</option>
               </select>
             </div>
 
@@ -753,15 +748,11 @@
       <section class="content-card">
         <h2 class="content-title">
           <i class="fas fa-users-cog"></i>
-          Agendamentos por servidor
+          Justificativas por servidor
         </h2>
-        <p class="content-subtitle">
-          Cada card abaixo representa um servidor e reúne os agendamentos vinculados a ele.
-          Clique no cabeçalho para expandir e visualizar os detalhes.
-        </p>
 
         <div id="resultadoAgendamentos" class="loading">
-          Carregando agendamentos...
+          Carregando justificativas...
         </div>
       </section>
 
@@ -999,7 +990,7 @@
       const store = EMP_STORE.get(empId);
       if (!el || !store) return;
       const total = store.ags.length;
-      el.innerHTML = `<i class="fas fa-layer-group"></i> ${total} agendamento(s)`;
+      el.innerHTML = `<i class="fas fa-layer-group"></i> ${total} registro(s)`;
     }
 
     function buildRowHTML(ag, empId) {
@@ -1021,18 +1012,22 @@
       const info = `${ag.data || ""} — ${ag.motivo || ""}`;
 
       return `
-        <tr data-ag-id="${ag.id}" data-emp-id="${empId}" data-sub-nome-uri="${safeEncode(nomeSub)}" data-info="${escapeHtml(info)}">
+        <tr data-record-id="${ag.id}" data-tipo="${escapeHtml(ag.tipo)}" data-emp-id="${empId}"
+            data-substituto-url="${escapeHtml(ag.substituto_url || '')}"
+            data-sub-nome-uri="${safeEncode(nomeSub)}" data-info="${escapeHtml(info)}">
           <td>${escapeHtml(ag.data || "")}</td>
           <td>${escapeHtml(ag.motivo || "")}</td>
           <td><span class="${cls}">${icon} ${escapeHtml(label)}</span></td>
           <td class="sub-cell">${subHtml}</td>
           <td>
             <div class="sub-actions">
-              <button type="button" class="sub-btn" onclick="openSubModal(${ag.id})" title="Editar substituições (M/I/T/N)">
+              ${ag.substituto_url ? `<button type="button" class="sub-btn" onclick="openSubModal(this)" title="Editar substituições (M/I/T/N)">
                 <i class="fas fa-pen"></i>
                 <span class="btn-text">Substituição</span>
-              </button>
-              <button type="button" class="submit-btn" onclick="excluirAgendamento(${ag.id})" title="Excluir agendamento">
+              </button>` : ''}
+              <button type="button" class="submit-btn" onclick="excluirJustificativa(this)"
+                      data-url="${escapeHtml(ag.delete_url)}" data-lote="${ag.lote ? '1' : '0'}"
+                      title="Excluir justificativa">
                 <i class="fas fa-trash-alt"></i>
                 <span class="btn-text">Excluir</span>
               </button>
@@ -1065,7 +1060,7 @@
       if (!tbody || !pager) return;
 
       if (total === 0) {
-        tbody.innerHTML = `<tr><td colspan="5" style="text-align:center;color:#6b7280;padding:14px;font-weight:800;">Nenhum agendamento.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="5" style="text-align:center;color:#6b7280;padding:14px;font-weight:800;">Nenhuma justificativa.</td></tr>`;
       } else {
         tbody.innerHTML = slice.map(ag => buildRowHTML(ag, empId)).join('');
       }
@@ -1095,7 +1090,7 @@
       pager.innerHTML = `
         <div class="emp-pager">
           <div class="emp-pager-left">
-            <span><i class="fas fa-list"></i> ${total} agendamento(s)</span>
+            <span><i class="fas fa-list"></i> ${total} registro(s)</span>
             <small>Mostrando <strong>${total === 0 ? 0 : (start + 1)}</strong>–<strong>${end}</strong></small>
             <label style="display:inline-flex;align-items:center;gap:8px;">
               <small>Por página:</small>
@@ -1144,7 +1139,7 @@
         if (!existingNote) {
           const note = document.createElement("div");
           note.className = "page-empty-note";
-          note.textContent = "Nenhum agendamento restante nesta página. Ajuste os filtros ou use a paginação para continuar.";
+          note.textContent = "Nenhuma justificativa restante nesta página.";
           container.prepend(note);
         }
       } else if (existingNote) {
@@ -1152,27 +1147,18 @@
       }
     }
 
-    function removeAgendamentoLocally(agId) {
-      for (const [empId, store] of EMP_STORE.entries()) {
-        const idx = store.ags.findIndex(ag => String(ag.id) === String(agId));
-        if (idx >= 0) {
-          store.ags.splice(idx, 1);
-
-          if (store.ags.length === 0) {
-            EMP_STORE.delete(empId);
-            const card = document.querySelector(`.employee-card[data-emp-id="${empId}"]`);
-            if (card) card.remove();
-            updateContainerEmptyState();
-            return { removed: true, empId, empty: true };
-          }
-
-          const totalPages = Math.max(1, Math.ceil(store.ags.length / store.perPage));
-          if (store.page > totalPages) store.page = totalPages;
-          renderEmployee(empId, store.page);
-          return { removed: true, empId, empty: false };
-        }
+    function removerJustificativas(empId, tipo, ids) {
+      const store = EMP_STORE.get(empId);
+      if (!store) return;
+      const removidos = new Set(ids);
+      store.ags = store.ags.filter(ag => ag.tipo !== tipo || !removidos.has(ag.id));
+      if (store.ags.length === 0) {
+        EMP_STORE.delete(empId);
+        document.querySelector(`.employee-card[data-emp-id="${empId}"]`)?.remove();
+        updateContainerEmptyState();
+      } else {
+        renderEmployee(empId);
       }
-      return { removed: false };
     }
 
     async function carregarAgendamentos(page = 1) {
@@ -1191,7 +1177,7 @@
       try {
         const params = new URLSearchParams({ page, nome, status, cargo });
         const csrf = getCSRFToken();
-        const res = await fetch(`/admin/agendamentos/ajax?${params.toString()}`, {
+        const res = await fetch(`{{ url_for('admin_agendamentos_ajax') }}?${params.toString()}`, {
           signal: currentController.signal,
           headers: { "X-CSRFToken": csrf }
         });
@@ -1232,7 +1218,7 @@
                   </div>
                   <div class="employee-header-right">
                     <span class="employee-count-badge" id="empCount-${f.id}">
-                      <i class="fas fa-layer-group"></i> ${agsSorted.length} agendamento(s)
+                      <i class="fas fa-layer-group"></i> ${agsSorted.length} registro(s)
                     </span>
                     <span class="employee-role">${escapeHtml(f.cargo || "")}</span>
                     <i class="fas fa-chevron-down chevron-toggle"></i>
@@ -1254,7 +1240,7 @@
                       <tbody id="tbody-${f.id}">
                         <tr>
                           <td colspan="5" style="text-align:center;color:#6b7280;padding:14px;font-weight:800;">
-                            Abra o card para carregar os agendamentos...
+                            Carregando justificativas...
                           </td>
                         </tr>
                       </tbody>
@@ -1276,8 +1262,8 @@
           }
         } else {
           const f = getFilters();
-          let motivo = "Nenhum agendamento encontrado.";
-          if (f.status || f.cargo || f.nome) motivo = "Nenhum agendamento encontrado para os filtros aplicados.";
+          let motivo = "Nenhuma justificativa encontrada.";
+          if (f.status || f.cargo || f.nome) motivo = "Nenhuma justificativa encontrada para os filtros aplicados.";
           html = `<p class="loading">${escapeHtml(motivo)}</p>`;
         }
 
@@ -1289,31 +1275,34 @@
       }
     }
 
-    async function excluirAgendamento(id) {
-      if (!confirm("Deseja realmente excluir este agendamento?")) return;
+    async function excluirJustificativa(button) {
+      const row = button.closest("tr");
+      if (!row || button.disabled) return;
+      const aviso = button.dataset.lote === "1"
+        ? "Excluir a licença médica de todo o período?"
+        : `Excluir esta justificativa?\n${row.dataset.info}`;
+      if (!confirm(aviso)) return;
 
+      button.disabled = true;
       try {
         const csrf = getCSRFToken();
-        const res = await fetch(`/admin/delete_agendamento/${id}`, {
+        const res = await fetch(button.dataset.url, {
           method: "POST",
+          credentials: "same-origin",
           headers: { "X-CSRFToken": csrf }
         });
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
 
-        if (data.success) {
-          const result = removeAgendamentoLocally(id);
-
-          if (!result.removed) {
-            // fallback seguro, se não achar no DOM/STORE
-            scheduleLoad(1);
-          }
-
-          showAlert(data.message || "Agendamento excluído com sucesso.", "success");
+        if (res.ok && data.success) {
+          removerJustificativas(Number(row.dataset.empId), row.dataset.tipo, data.removidos);
+          showAlert(data.message || "Justificativa excluída.", "success");
         } else {
           showAlert(data.error || "Não foi possível excluir.", "error");
         }
       } catch (err) {
         showAlert("Falha na conexão ao excluir.", "error");
+      } finally {
+        button.disabled = false;
       }
     }
 
@@ -1384,17 +1373,16 @@
       inpM.focus();
     }
 
-    function openSubModal(agId) {
-      subCurrentAgId = agId;
-
-      const row = document.querySelector(`tr[data-ag-id="${agId}"]`);
+    function openSubModal(button) {
+      const row = button.closest("tr");
+      subCurrentAgId = row.dataset.recordId;
       const currentUri = row ? (row.getAttribute('data-sub-nome-uri') || '') : '';
       const currentRaw = safeDecode(currentUri);
       const info = row ? (row.getAttribute('data-info') || '') : '';
 
       if (helpEl) {
         helpEl.textContent = info
-          ? `Agendamento: ${info}. Preencha M/I/T/N (em branco remove).`
+          ? `${info}. Preencha M/I/T/N (em branco remove).`
           : 'Preencha os turnos (M/I/T/N). Se deixar tudo em branco, remove substitutos.';
       }
 
@@ -1410,6 +1398,9 @@
 
     async function saveSubTurnos() {
       if (!subCurrentAgId) return;
+      const agId = subCurrentAgId;
+      const row = document.querySelector(`tr[data-tipo="agendamento"][data-record-id="${agId}"]`);
+      if (!row) return closeSubModal();
 
       btnSave.disabled = true;
 
@@ -1418,7 +1409,7 @@
 
       try {
         const csrf = getCSRFToken();
-        const res = await fetch(`/admin/agendamento/${subCurrentAgId}/substituto`, {
+        const res = await fetch(row.dataset.substitutoUrl, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -1436,15 +1427,12 @@
           return;
         }
 
-        const row = document.querySelector(`tr[data-ag-id="${subCurrentAgId}"]`);
-        if (row) {
-          row.setAttribute('data-sub-nome-uri', safeEncode(serialized));
-          setSubCellHTML(row, serialized);
-        }
+        row.setAttribute('data-sub-nome-uri', safeEncode(serialized));
+        setSubCellHTML(row, serialized);
 
         // também atualiza no store
         for (const [, store] of EMP_STORE.entries()) {
-          const ag = store.ags.find(x => String(x.id) === String(subCurrentAgId));
+          const ag = store.ags.find(x => x.tipo === "agendamento" && String(x.id) === agId);
           if (ag) {
             ag.nome_substituto = serialized;
             break;

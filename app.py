@@ -2013,6 +2013,12 @@ _SUBMISSION_ENDPOINTS = {
     "relatar_esquecimento": "minhas_justificativas",
     "justificar_ponto": "minhas_justificativas",
 }
+_ENDPOINTS_FORMULARIO_PONTO = {"agendar", "justificar_ponto", "relatar_esquecimento"}
+
+
+def _voltar_ao_formulario_ponto(motivo=None):
+    endpoint = "justificar_ponto" if request.endpoint == "relatar_esquecimento" else request.endpoint
+    return redirect(url_for(endpoint, motivo=motivo), code=303)
 
 
 def _submission_serializer():
@@ -2057,12 +2063,18 @@ def _validate_submission_token():
         ):
             raise BadData("Invalid submission token")
     except BadData:
+        if request.endpoint in {"agendar", "justificar_ponto"}:
+            flash("Este formulário expirou. Confira os dados e envie novamente.", "danger")
+            return _render_agendar_ponto(), 400
         flash("Este formulário expirou. Confira os dados e envie novamente.", "warning")
         return redirect(url_for(request.endpoint), code=303)
 
     g.submission_id = payload["id"]
     if db.session.get(FormSubmission, g.submission_id) is not None:
         flash("Este envio já foi recebido. Confira o registro na consulta.", "info")
+        if request.endpoint in _ENDPOINTS_FORMULARIO_PONTO:
+            motivo = "ESQUECIMENTO" if request.endpoint == "relatar_esquecimento" else request.form.get("motivo")
+            return _voltar_ao_formulario_ponto(motivo)
         return redirect(url_for(_SUBMISSION_ENDPOINTS[request.endpoint]), code=303)
 
 
@@ -2496,11 +2508,12 @@ def minhas_justificativas():
         ag.motivo.label("motivo"), ag.status.label("status"),
         ag.substituicao.label("substituicao"), ag.nome_substituto.label("nome_substituto"),
         literal("agendamento").label("tipo"), literal(True).label("tem_horario"),
+        ag.lote_id.label("lote_id"),
     ).filter(ag.funcionario_id == current_user.id)
     justificativas = db.session.query(
         jp.id, jp.data, jp.data_fim, jp.motivo, jp.status,
         literal(None, type_=db.String()), literal(None, type_=db.String()),
-        literal("justificativa"), literal(True),
+        literal("justificativa"), literal(True), literal(None, type_=db.String()),
     ).filter(jp.user_id == current_user.id)
     esquecimentos = db.session.query(
         esc.id, esc.data_esquecimento, literal(None, type_=db.Date()),
@@ -2508,6 +2521,7 @@ def minhas_justificativas():
         literal(None, type_=db.String()), literal(None, type_=db.String()),
         literal("esquecimento"),
         or_(*(getattr(esc, campo).is_not(None) for campo in _MARCACOES_ESQUECIMENTO)),
+        literal(None, type_=db.String()),
     ).filter(esc.user_id == current_user.id)
 
     if status in ("em_espera", "pendente", "deferido", "indeferido", "registrado"):
@@ -2570,6 +2584,7 @@ def minhas_justificativas():
         q=q,
         status=status,
         rotulos=rotulos,
+        declaracao_url_historico=_declaracao_url_historico,
     )
 
 
@@ -3200,8 +3215,14 @@ def _horario_declaracao_usuario(usuario, data_ref, *, apenas_vigente=False):
     try:
         base_query = UserHorarioTrabalho.query.filter(
             UserHorarioTrabalho.user_id == usuario.id,
-            UserHorarioTrabalho.ativo.is_(True),
         )
+        if apenas_vigente:
+            base_query = base_query.filter(or_(
+                UserHorarioTrabalho.ativo.is_(True),
+                UserHorarioTrabalho.vigencia_fim.is_not(None),
+            ))
+        else:
+            base_query = base_query.filter(UserHorarioTrabalho.ativo.is_(True))
 
         horarios = []
         if data_ref:
@@ -3272,7 +3293,7 @@ def _motivo_declaracao_ponto(agendamento):
     if motivo in MOTIVOS_DECLARACAO_PONTO and motivo != "OUTROS":
         return motivo, MOTIVOS_DECLARACAO_PONTO[motivo], ""
 
-    outros = _motivo_legivel(motivo)
+    outros = "Dispensa Legal (Tribunal do Júri)" if motivo == "DL" else _motivo_legivel(motivo)
     return motivo, "Outros", outros
 
 
@@ -3281,13 +3302,34 @@ def _is_agendamento_deferido(agendamento) -> bool:
     return status.startswith("deferid")
 
 
+_STATUS_DECLARACAO_PONTO = ("em_espera", "pendente", "deferido")
+
+
+def _status_permite_declaracao_ponto(status):
+    return (status or "").strip().lower() in _STATUS_DECLARACAO_PONTO
+
+
 def _agendamento_tem_declaracao_ponto(agendamento) -> bool:
     motivo = (
         getattr(agendamento, "motivo", None)
         or getattr(agendamento, "tipo_folga", None)
         or ""
     ).strip().upper()
-    return motivo not in {"FS", "LM"}
+    return motivo not in {"FS", "LM"} and _status_permite_declaracao_ponto(agendamento.status)
+
+
+def _justificativa_tem_declaracao_ponto(pedido):
+    return pedido.motivo in MOTIVOS_NOVA_JUSTIFICATIVA and _status_permite_declaracao_ponto(pedido.status)
+
+
+def _declaracao_url_historico(registro):
+    if registro.tipo == "agendamento" and _agendamento_tem_declaracao_ponto(registro):
+        return url_for("agendamento_declaracao_ponto", agendamento_id=registro.id)
+    if registro.tipo == "justificativa" and _justificativa_tem_declaracao_ponto(registro):
+        return url_for("justificativa_ponto_declaracao", pedido_id=registro.id)
+    if registro.tipo == "esquecimento" and registro.tem_horario and registro.status == "deferido":
+        return url_for("esquecimento_ponto_declaracao", esquecimento_id=registro.id)
+    return None
 
 
 def _assinatura_diretora_abs_path():
@@ -3653,13 +3695,16 @@ def _registrar_justificativa_ponto(motivo):
                 user_id=current_user.id, motivo=motivo, data=data_inicio,
             ))
             db.session.commit()
-            flash("Justificativa enviada para análise.", "success")
+            flash(
+                "Sua justificativa foi registrada com sucesso e encaminhada para análise.",
+                "justificativa_enviada",
+            )
     except SQLAlchemyError:
         db.session.rollback()
         current_app.logger.exception("Falha ao salvar justificativa de ponto")
         flash("Não foi possível salvar a justificativa. Tente novamente.", "danger")
         return _render_agendar_ponto(), 500
-    return redirect(url_for("minhas_justificativas", q=data_inicio.isoformat()), code=303)
+    return _voltar_ao_formulario_ponto(motivo)
 
 
 @app.route("/admin/justificativas-ponto", methods=["GET", "POST"])
@@ -3733,14 +3778,14 @@ def justificativa_ponto_declaracao(pedido_id):
     pedido = JustificativaPonto.query.get_or_404(pedido_id)
     if current_user.tipo != "administrador" and pedido.user_id != current_user.id:
         abort(403)
-    if pedido.status != "deferido":
+    if not _justificativa_tem_declaracao_ponto(pedido):
         abort(404)
     return _send_declaracao_ponto_pdf(
         f"declaracao_justificativa_{pedido.id}.pdf", pedido.usuario, pedido.data, pedido.data_fim,
         pedido.motivo,
         horario=pedido.intervalo or _horario_declaracao_usuario(pedido.usuario, pedido.data, apenas_vigente=True),
-        outros_texto=pedido.descricao if pedido.motivo == "OUTROS" else "",
-        deferido=True, funcionario_id=pedido.user_id,
+        outros_texto=(pedido.descricao or "Motivo não detalhado no registro") if pedido.motivo == "OUTROS" else "",
+        deferido=_is_agendamento_deferido(pedido), funcionario_id=pedido.user_id,
     )
 
 
@@ -3872,7 +3917,7 @@ def agendar():
             data_folga = datetime.datetime.strptime(data_folga, "%Y-%m-%d").date()
         except (TypeError, ValueError):
             flash("Data inválida.", "danger")
-            return redirect(url_for(request.endpoint, motivo=tipo_folga), code=303)
+            return _render_agendar_ponto(), 400
 
         # ✅ Período para LM (data_fim)
         data_fim = None
@@ -3881,14 +3926,14 @@ def agendar():
                 data_fim = datetime.datetime.strptime(data_fim_str, "%Y-%m-%d").date()
             except (TypeError, ValueError):
                 flash("Data final inválida.", "danger")
-                return redirect(url_for(request.endpoint, motivo=tipo_folga), code=303)
+                return _render_agendar_ponto(), 400
 
             if data_fim < data_folga:
                 flash(
                     "Período inválido: a data final não pode ser menor que a data inicial.",
                     "danger",
                 )
-                return redirect(url_for(request.endpoint, motivo=tipo_folga), code=303)
+                return _render_agendar_ponto(), 400
 
         # ---- Regras específicas AB (1 por mês; 6 deferidas por ano) ----
         if tipo_folga == "AB":
@@ -3928,7 +3973,7 @@ def agendar():
                 ).date()
             except ValueError:
                 flash("Data de referência inválida.", "danger")
-                return redirect(url_for(request.endpoint, motivo=tipo_folga), code=303)
+                return _render_agendar_ponto(), 400
         else:
             data_referencia = None
 
@@ -3938,7 +3983,7 @@ def agendar():
             minutos = int(request.form.get("quantidade_minutos", "0").strip() or 0)
         except ValueError:
             flash("Horas ou minutos inválidos.", "danger")
-            return redirect(url_for(request.endpoint, motivo=tipo_folga), code=303)
+            return _render_agendar_ponto(), 400
 
         total_minutos = (horas * 60) + minutos
         usuario = User.query.get(current_user.id)
@@ -3950,7 +3995,7 @@ def agendar():
                     "Informe um tempo válido para Banco de Horas (minutos entre 0 e 59 e total > 0).",
                     "danger",
                 )
-                return redirect(url_for(request.endpoint, motivo=tipo_folga), code=303)
+                return _render_agendar_ponto(), 400
 
             # Data de referência não pode ser posterior à data da folga (início)
             if data_referencia and data_referencia > data_folga:
@@ -3958,7 +4003,7 @@ def agendar():
                     "A data de referência do Banco de Horas não pode ser posterior à data da folga.",
                     "danger",
                 )
-                return redirect(url_for(request.endpoint, motivo=tipo_folga), code=303)
+                return _render_agendar_ponto(), 400
 
             # Saldo suficiente usando a mesma regra exibida em /consultar_horas.
             resumo_bh = _calcular_bh_usuario(current_user.id, usuario)
@@ -3970,7 +4015,7 @@ def agendar():
                     f"Você não possui horas suficientes no banco de horas para este agendamento. Saldo disponível: {saldo_h}h {saldo_m:02d}min.",
                     "danger",
                 )
-                return redirect(url_for(request.endpoint, motivo=tipo_folga), code=303)
+                return _render_agendar_ponto(), 400
         else:
             # Para motivos diferentes de BH, zera horas/minutos
             horas = 0
@@ -4011,7 +4056,7 @@ def agendar():
         try:
             # Se for LM e veio data_fim válida (período inclusive)
             if not _claim_form_submission():
-                return redirect(url_for("minhas_justificativas"), code=303)
+                return _voltar_ao_formulario_ponto(tipo_folga)
 
             if tipo_folga == "LM" and data_fim:
                 lote_id = uuid.uuid4().hex if has_lote_id else None
@@ -4496,11 +4541,15 @@ def agendar():
                     "warning",
                 )
 
-        except Exception as e:
+        except Exception:
             db.session.rollback()
-            flash(f"Erro ao salvar agendamento: {str(e)}", "danger")
+            current_app.logger.exception("Falha no envio do agendamento")
+            if ag_principal is None:
+                flash("Não foi possível salvar o agendamento. Tente novamente.", "danger")
+                return _render_agendar_ponto(), 500
+            flash("Agendamento registrado, mas não foi possível concluir o envio da confirmação.", "warning")
 
-        return redirect(url_for(request.endpoint, motivo=tipo_folga), code=303)
+        return _voltar_ao_formulario_ponto(tipo_folga)
 
     return _render_agendar_ponto()
 
@@ -5608,18 +5657,29 @@ def aprovar_usuarios():
 # DELETAR AGENDAMENTO (FUNCIONÁRIO)
 # ===========================================
 @app.route("/delete_agendamento/<int:id>", methods=["POST"])
+@app.route("/minhas_justificativas/<tipo>/<int:id>/cancelar", methods=["POST"])
 @login_required
-def delete_agendamento(id):
-    agendamento = Agendamento.query.get_or_404(id)
-
-    if agendamento.funcionario_id == current_user.id:
-        db.session.delete(agendamento)
+def delete_agendamento(id, tipo="agendamento"):
+    if tipo not in ("agendamento", "justificativa"):
+        abort(404)
+    try:
+        registros = _registros_para_excluir_justificativa(tipo, id, current_user.id)
+        if not registros:
+            abort(404)
+        if any(registro.status not in _FOLGA_PENDENTE for registro in registros):
+            db.session.rollback()
+            flash("Só é possível cancelar solicitações que ainda estão em espera.", "warning")
+            return redirect(url_for("minhas_justificativas"), code=303)
+        for registro in registros:
+            db.session.delete(registro)
         db.session.commit()
-        flash("Agendamento excluído com sucesso.", "success")
-    else:
-        flash("Você não tem permissão para excluir este agendamento.", "danger")
+        flash("Solicitação cancelada.", "success")
+    except SQLAlchemyError:
+        db.session.rollback()
+        current_app.logger.exception("Erro ao cancelar justificativa %s/%s", tipo, id)
+        flash("Não foi possível cancelar a solicitação. Tente novamente.", "danger")
 
-    return redirect(url_for("minhas_justificativas"))
+    return redirect(url_for("minhas_justificativas"), code=303)
 
 
 # ===========================================
@@ -5661,14 +5721,14 @@ def _registrar_esquecimento_ponto(data_informada, observacao=None):
                 data_esquecimento=nova_data, motivo=observacao, status="deferido", **marcacoes,
             ))
             db.session.commit()
-            flash("Esquecimento deferido automaticamente. A declaração já está disponível.", "success")
+            flash("A declaração já está disponível em Minhas Justificativas.", "esquecimento_deferido")
     except SQLAlchemyError:
         db.session.rollback()
         current_app.logger.exception("Falha ao salvar esquecimento de ponto")
         flash("Não foi possível salvar o esquecimento. Tente novamente.", "danger")
         return formulario(500)
 
-    return redirect(url_for("minhas_justificativas", q=nova_data.isoformat()), code=303)
+    return _voltar_ao_formulario_ponto("ESQUECIMENTO")
 
 
 # ===========================================
@@ -5765,6 +5825,8 @@ def relatorio_ponto():
 
     mes_selecionado = request.args.get("mes", type=int)
     ano_selecionado = request.args.get("ano", type=int) or datetime.datetime.now().year
+    incluir_em_espera = request.args.get("incluir_em_espera") == "1"
+    status_relatorio = _STATUS_DECLARACAO_PONTO if incluir_em_espera else ("deferido",)
 
     # Filtros/ordenação opcionais no backend
     busca = (request.args.get("q") or "").strip()
@@ -5795,16 +5857,16 @@ def relatorio_ponto():
 
         # =========================
         # AGENDAMENTOS
-        # ✅ SOMENTE DEFERIDOS
+        # Deferidos por padrão. Em espera só entra sob solicitação explícita.
         # =========================
         agendamentos = (
             Agendamento.query.join(Agendamento.funcionario)
             .options(joinedload(Agendamento.funcionario))
             .filter(
                 User.ativo.is_(True),
-                Agendamento.data >= periodo_inicio,
-                Agendamento.data <= periodo_fim,
-                func.lower(Agendamento.status) == "deferido",
+                Agendamento.data >= periodo_inicio.date(),
+                Agendamento.data <= periodo_fim.date(),
+                func.lower(Agendamento.status).in_(status_relatorio),
             )
             .all()
         )
@@ -5826,6 +5888,7 @@ def relatorio_ponto():
                     "tipo_slug": "agendamento",
                     "data": ag.data,
                     "motivo": motivo or "Sem Motivo",
+                    "em_espera": not _is_agendamento_deferido(ag),
                     "declaracao_url": url_for("agendamento_declaracao_ponto", agendamento_id=ag.id)
                     if _agendamento_tem_declaracao_ponto(ag) else None,
                     "horapentrada": "—",
@@ -5853,8 +5916,8 @@ def relatorio_ponto():
             .options(joinedload(EsquecimentoPonto.usuario))
             .filter(
                 User.ativo.is_(True),
-                EsquecimentoPonto.data_esquecimento >= periodo_inicio,
-                EsquecimentoPonto.data_esquecimento <= periodo_fim,
+                EsquecimentoPonto.data_esquecimento >= periodo_inicio.date(),
+                EsquecimentoPonto.data_esquecimento <= periodo_fim.date(),
             )
             .all()
         )
@@ -5903,7 +5966,7 @@ def relatorio_ponto():
             .options(joinedload(JustificativaPonto.usuario))
             .filter(
                 User.ativo.is_(True),
-                JustificativaPonto.status == "deferido",
+                JustificativaPonto.status.in_(status_relatorio),
                 JustificativaPonto.data <= periodo_fim.date(),
                 func.coalesce(JustificativaPonto.data_fim, JustificativaPonto.data) >= periodo_inicio.date(),
             )
@@ -5911,7 +5974,7 @@ def relatorio_ponto():
         )
         for pedido in justificativas:
             usuario = pedido.usuario
-            motivo = MOTIVOS_NOVA_JUSTIFICATIVA[pedido.motivo]
+            motivo = MOTIVOS_NOVA_JUSTIFICATIVA.get(pedido.motivo, pedido.motivo)
             observacao = pedido.descricao or ""
             registros.append({
                 "id": pedido.id,
@@ -5922,9 +5985,11 @@ def relatorio_ponto():
                 "data": pedido.data,
                 "data_fim": pedido.data_fim,
                 "motivo": motivo,
+                "em_espera": not _is_agendamento_deferido(pedido),
                 "observacao": observacao,
                 "intervalo": pedido.intervalo,
-                "declaracao_url": url_for("justificativa_ponto_declaracao", pedido_id=pedido.id),
+                "declaracao_url": url_for("justificativa_ponto_declaracao", pedido_id=pedido.id)
+                if _justificativa_tem_declaracao_ponto(pedido) else None,
                 "conferido": pedido.conferido,
                 "_nome_norm": _relatorio_norm_text(usuario.nome),
                 "_registro_key": _relatorio_registro_key(usuario.registro),
@@ -6017,6 +6082,7 @@ def relatorio_ponto():
         ano_selecionado=ano_selecionado,
         periodo_inicio=periodo_inicio,
         periodo_fim=periodo_fim,
+        incluir_em_espera=incluir_em_espera,
         # mantém filtros disponíveis no template
         q=busca,
         tipo_filtro=tipo_filtro,
@@ -6056,7 +6122,9 @@ def atualizar_conferido():
     tipo_norm = str(tipo).strip().lower()
 
     if tipo_norm == "agendamento":
-        registro = Agendamento.query.get(registro_id)
+        registro = Agendamento.query.filter(
+            Agendamento.id == registro_id, func.lower(Agendamento.status) == "deferido"
+        ).first()
     elif tipo_norm in ("esquecimento de ponto", "esquecimento", "esquecimento_ponto"):
         registro = EsquecimentoPonto.query.get(registro_id)
     elif tipo_norm == "justificativa":
@@ -8932,38 +9000,6 @@ def _norm_status(s: str) -> str:
     return s
 
 
-def _status_matches(filter_status: str, raw_status: str) -> bool:
-    """
-    filter_status: deferido | indeferido | em_espera | ""
-    """
-    if not filter_status:
-        return True
-
-    fs = _norm_status(filter_status)  # "em espera" etc
-    st = _norm_status(raw_status)
-
-    # deferido/deferida
-    if fs == "deferido":
-        return st.startswith("deferid")
-
-    # indeferido/indeferida
-    if fs == "indeferido":
-        return st.startswith("indeferid")
-
-    # em espera / pendente / aguardando / em análise
-    # seu select manda "em_espera"
-    if fs in ("em espera", "em_espera"):
-        return (
-            "espera" in st
-            or "penden" in st
-            or "aguard" in st
-            or "analis" in st  # analise / análise / analisando
-        )
-
-    # fallback: comparação direta
-    return fs == st
-
-
 def _display_status(raw_status: str) -> str:
     """
     Padroniza o texto exibido no front (melhora consistência).
@@ -8982,32 +9018,47 @@ def _display_status(raw_status: str) -> str:
     return rs.title() if rs else ""
 
 
-def _get_ag_datetime(ag):
-    for attr in ("data", "data_agendada", "data_inicio", "created_at"):
-        val = getattr(ag, attr, None)
-        if isinstance(val, datetime.datetime):
-            return val
-        if isinstance(val, datetime.date):
-            return datetime.datetime(val.year, val.month, val.day)
-    return None
+def _filtrar_status_gestao(query, coluna, status):
+    st = func.lower(func.trim(coluna))
+    if status in ("deferido", "indeferido"):
+        return query.filter(st.like(status[:-1] + "%"))
+    if status == "em_espera":
+        return query.filter(or_(*(st.like(p) for p in (
+            "%espera%", "%penden%", "%aguard%", "%an_lis%",
+        ))))
+    return query.filter(st == status) if status else query
 
 
-def _ord_key(val_dt):
-    if isinstance(val_dt, datetime.datetime):
-        try:
-            return int(val_dt.timestamp())
-        except Exception:
-            return int(val_dt.strftime("%Y%m%d%H%M%S"))
-    return 0
+def _linhas_gestao_justificativas(status):
+    ag, jp, ep = Agendamento, JustificativaPonto, EsquecimentoPonto
 
+    def vazio():
+        return literal(None, type_=db.String())
 
-def _fmt_br(val_dt):
-    if isinstance(val_dt, (datetime.datetime, datetime.date)):
-        return val_dt.strftime("%d/%m/%Y")
-    return ""
+    agendamentos = db.session.query(
+        ag.funcionario_id.label("user_id"), ag.id.label("id"),
+        ag.data.label("data"), ag.data_fim.label("data_fim"),
+        ag.motivo.label("motivo"), ag.status.label("status"),
+        ag.nome_substituto.label("nome_substituto"), ag.substituicao.label("substituicao"),
+        ag.lote_id.label("lote_id"), literal("agendamento").label("tipo"),
+    )
+    justificativas = db.session.query(
+        jp.user_id, jp.id, jp.data, jp.data_fim, jp.motivo, jp.status,
+        vazio(), vazio(), vazio(), literal("justificativa"),
+    )
+    esquecimentos = db.session.query(
+        ep.user_id, ep.id, ep.data_esquecimento, literal(None, type_=db.Date()),
+        literal("ESQUECIMENTO"), ep.status, vazio(), vazio(), vazio(),
+        literal("esquecimento"),
+    )
+    return _filtrar_status_gestao(agendamentos, ag.status, status).union_all(
+        _filtrar_status_gestao(justificativas, jp.status, status),
+        _filtrar_status_gestao(esquecimentos, ep.status, status),
+    ).subquery()
 
 
 @app.route("/admin/agendamentos", methods=["GET"])
+@app.route("/admin/justificativas", methods=["GET"])
 @login_required
 def admin_agendamentos():
     if getattr(current_user, "tipo", None) != "administrador":
@@ -9017,6 +9068,7 @@ def admin_agendamentos():
 
 
 @app.route("/admin/agendamentos/ajax", methods=["GET"])
+@app.route("/admin/justificativas/ajax", methods=["GET"])
 @login_required
 def admin_agendamentos_ajax():
     if getattr(current_user, "tipo", None) != "administrador":
@@ -9038,14 +9090,11 @@ def admin_agendamentos_ajax():
         if order not in ("asc", "desc"):
             order = "desc"
 
-        # Base query: usuarios que possuem agendamentos
-        query = User.query.options(selectinload(User.agendamentos)).filter(
-            User.agendamentos.any()
-        )  # só quem tem agendamento
-
-        # Somente ativos (se existir a coluna)
-        if hasattr(User, "ativo"):
-            query = query.filter(User.ativo.is_(True))
+        linhas = _linhas_gestao_justificativas(status)
+        query = User.query.filter(
+            User.ativo.is_(True),
+            User.id.in_(db.select(linhas.c.user_id)),
+        )
 
         if nome:
             query = query.filter(User.nome.ilike(f"%{nome}%"))
@@ -9053,83 +9102,46 @@ def admin_agendamentos_ajax():
         if cargo:
             query = query.filter(User.cargo == cargo)
 
-        # ✅ IMPORTANTE: quando filtra status, filtra também os usuários no DB
-        # (para a paginação ficar coerente e não dar “falso vazio”)
-        if status:
-            st_col = func.lower(func.coalesce(Agendamento.status, ""))
-
-            if status == "deferido":
-                query = query.filter(User.agendamentos.any(st_col.like("deferid%")))
-            elif status == "indeferido":
-                query = query.filter(User.agendamentos.any(st_col.like("indeferid%")))
-            elif status == "em_espera":
-                query = query.filter(
-                    User.agendamentos.any(
-                        or_(
-                            st_col.like("%espera%"),
-                            st_col.like("%penden%"),
-                            st_col.like("%aguard%"),
-                            st_col.like("%analis%"),
-                        )
-                    )
-                )
-
-        query = query.order_by(User.nome.asc())
-
-        funcionarios = query.paginate(page=page, per_page=per_page, error_out=False)
+        funcionarios = query.order_by(User.nome, User.id).paginate(
+            page=page, per_page=per_page, error_out=False,
+        )
+        por_servidor = defaultdict(list)
+        if funcionarios.items:
+            registros = db.session.query(linhas).filter(
+                linhas.c.user_id.in_([usuario.id for usuario in funcionarios.items])
+            ).order_by(linhas.c.data, linhas.c.tipo, linhas.c.id)
+            for registro in registros:
+                eh_agendamento = registro.tipo == "agendamento"
+                fim = (registro.data_fim or registro.data) if not eh_agendamento else registro.data
+                por_servidor[registro.user_id].append({
+                    "id": registro.id,
+                    "tipo": registro.tipo,
+                    "data": _formatar_periodo_folga(registro.data, fim),
+                    "data_iso": registro.data.isoformat(),
+                    "motivo": MOTIVOS_FORMULARIO_PONTO.get(registro.motivo, registro.motivo),
+                    "status": _display_status(registro.status),
+                    "lote": bool(eh_agendamento and registro.motivo == "LM" and registro.lote_id),
+                    "delete_url": url_for(
+                        "admin_delete_agendamento", tipo=registro.tipo, id=registro.id,
+                    ),
+                    "substituto_url": url_for("admin_agendamento_set_substituto", id=registro.id)
+                    if eh_agendamento else None,
+                    "nome_substituto": registro.nome_substituto or "",
+                    "substituicao": registro.substituicao or "",
+                })
 
         dados = []
-
-        for funci in funcionarios.items:
-            ags_tmp = []
-
-            for ag in funci.agendamentos or []:
-                ag_status_raw = (getattr(ag, "status", "") or "").strip()
-
-                # aplica filtro robusto
-                if status and (not _status_matches(status, ag_status_raw)):
-                    continue
-
-                ag_dt = _get_ag_datetime(ag)
-
-                nome_sub = (getattr(ag, "nome_substituto", None) or "").strip()
-                subs_flag = (getattr(ag, "substituicao", None) or "").strip()
-
-                # opcional: ajuda o front a ordenar melhor se quiser
-                iso = (
-                    ag_dt.isoformat() if isinstance(ag_dt, datetime.datetime) else None
-                )
-
-                ags_tmp.append(
-                    {
-                        "id": ag.id,
-                        "data": _fmt_br(ag_dt),
-                        "data_iso": iso,
-                        "motivo": getattr(ag, "motivo", None) or "",
-                        "status": _display_status(ag_status_raw),
-                        # (não é usado pelo seu front atual, mas fica coerente)
-                        "delete_url": url_for("admin_delete_agendamento", id=ag.id),
-                        # enviados para o front (edição/visualização)
-                        "nome_substituto": nome_sub,
-                        "substituicao": subs_flag,
-                        "_ord": _ord_key(ag_dt),
-                    }
-                )
-
-            reverse = order != "asc"
-            ags_tmp.sort(key=lambda x: x["_ord"], reverse=reverse)
-            for item in ags_tmp:
-                item.pop("_ord", None)
-
-            if ags_tmp:
-                dados.append(
-                    {
-                        "id": funci.id,
-                        "funcionario": (funci.nome or "").title(),
-                        "cargo": funci.cargo or "",
-                        "agendamentos": ags_tmp,
-                    }
-                )
+        for usuario in funcionarios.items:
+            itens = sorted(
+                por_servidor[usuario.id], key=lambda item: item["data_iso"],
+                reverse=order == "desc",
+            )
+            dados.append({
+                "id": usuario.id,
+                "funcionario": (usuario.nome or "").title(),
+                "cargo": usuario.cargo or "",
+                "agendamentos": itens,
+            })
 
         return jsonify(
             {
@@ -9161,31 +9173,78 @@ def admin_agendamentos_ajax():
 
     except Exception:
         current_app.logger.exception("Erro em /admin/agendamentos/ajax")
-        return jsonify({"error": "Erro interno ao carregar agendamentos."}), 500
+        return jsonify({"error": "Não foi possível carregar as justificativas."}), 500
+
+
+def _registros_para_excluir_justificativa(tipo, id, usuario_id=None):
+    modelos = {
+        "agendamento": (Agendamento, Agendamento.funcionario_id),
+        "justificativa": (JustificativaPonto, JustificativaPonto.user_id),
+        "esquecimento": (EsquecimentoPonto, EsquecimentoPonto.user_id),
+    }
+    modelo, proprietario = modelos[tipo]
+    consulta = modelo.query
+    if usuario_id is not None:
+        consulta = consulta.filter(proprietario == usuario_id)
+    filtro = modelo.id == id
+    if modelo is Agendamento:
+        agendamento = consulta.filter(filtro).first()
+        if agendamento is None:
+            return []
+        if len(_chave_solicitacao_folga(agendamento)) == 2:
+            filtro = (
+                (Agendamento.funcionario_id == agendamento.funcionario_id)
+                & (Agendamento.lote_id == agendamento.lote_id)
+                & (Agendamento.motivo == "LM")
+            )
+    return consulta.filter(filtro).populate_existing().order_by(modelo.id).with_for_update().all()
 
 
 # Exempt + validação manual do header CSRF
 @csrf.exempt
 @app.route("/admin/delete_agendamento/<int:id>", methods=["POST"])
+@app.route("/admin/justificativas/<tipo>/<int:id>/excluir", methods=["POST"])
 @login_required
-def admin_delete_agendamento(id):
+def admin_delete_agendamento(id, tipo="agendamento"):
     if getattr(current_user, "tipo", None) != "administrador":
         return jsonify({"error": "Acesso negado"}), 403
 
     if not _csrf_ok_from_header(request):
         return jsonify({"error": "CSRF inválido ou ausente."}), 400
 
+    if tipo not in ("agendamento", "justificativa", "esquecimento"):
+        return jsonify({"error": "Tipo de justificativa inválido."}), 404
+
     try:
-        agendamento = Agendamento.query.get_or_404(id)
-        db.session.delete(agendamento)
+        registros = _registros_para_excluir_justificativa(tipo, id)
+        if not registros:
+            return jsonify({"error": "Justificativa não encontrada ou já excluída."}), 404
+        removidos = [registro.id for registro in registros]
+        motivos = set()
+        if tipo == "agendamento":
+            usuario_id = registros[0].funcionario_id
+            for registro in registros:
+                if _display_status(registro.status) == "Deferido":
+                    motivos.update((valor or "").strip().upper() for valor in (
+                        registro.motivo, registro.tipo_folga,
+                    ))
+        for registro in registros:
+            db.session.delete(registro)
+        if "BH" in motivos:
+            usuario = db.session.get(User, usuario_id)
+            usuario.banco_horas = _calcular_bh_usuario(usuario_id, usuario)["saldo_disponivel_min"]
+        if "TRE" in motivos:
+            sync_tre_user(usuario_id, commit=False)
         db.session.commit()
-        return jsonify(
-            {"success": True, "message": "Agendamento excluído com sucesso."}
+        current_app.logger.info(
+            "Justificativa %s/%s excluída por admin %s (%s registros).",
+            tipo, id, current_user.id, len(removidos),
         )
-    except Exception:
+        return jsonify(success=True, message="Justificativa excluída.", removidos=removidos)
+    except SQLAlchemyError:
         db.session.rollback()
-        current_app.logger.exception("Erro ao excluir agendamento")
-        return jsonify({"error": "Não foi possível excluir o agendamento."}), 500
+        current_app.logger.exception("Erro ao excluir justificativa %s/%s", tipo, id)
+        return jsonify({"error": "Não foi possível excluir a justificativa."}), 500
 
 
 # ✅ ROTA: salvar substituto (M/I/T/N serializado no campo nome_substituto)

@@ -147,9 +147,18 @@ class JustificativasTests(unittest.TestCase):
         self.assertRegex(grade, rb'agenda-em-espera\s+ponto-registro')
         self.assertIn(b'>CAP</span>', grade)
         self.assertNotIn(b'>CAP</span>', self.outro_client.get("/calendario/2026/12").data)
-        self.assertEqual(self.client.get(url).status_code, 404)
+        with patch.object(system, "_assinatura_diretora_abs_path") as chefia, patch.object(
+            system, "_assinatura_servidor_abs_path"
+        ) as servidor:
+            self.assertTrue(self.client.get(url).data.startswith(b"%PDF"))
+            chefia.assert_not_called()
+            servidor.assert_not_called()
+        self.assertIn(url.encode(), self.client.get("/minhas_justificativas").data)
         self.assertEqual(self.client.get("/admin/justificativas-ponto").status_code, 403)
         self.assertNotIn(url.encode(), self.admin_client.get("/relatorio_ponto?mes=12&ano=2026").data)
+        incluindo = self.admin_client.get("/relatorio_ponto?mes=12&ano=2026&incluir_em_espera=1").data
+        self.assertIn(url.encode(), incluindo)
+        self.assertIn(b'class="ponto-em-espera">Em espera', incluindo)
         self.assertEqual(self.decidir(pedido.id, "deferido").status_code, 303)
         self.assertEqual(self.decidir(pedido.id, "indeferido").status_code, 303)
         system.db.session.refresh(pedido)
@@ -182,6 +191,122 @@ class JustificativasTests(unittest.TestCase):
         self.assertEqual(pedido.status, "indeferido")
         self.assertEqual(self.client.get(f"/justificativas-ponto/{pedido.id}/declaracao").status_code, 404)
         self.assertRegex(self.client.get("/calendario/2026/12").data, rb'agenda-indeferido\s+ponto-registro')
+
+    def test_envio_volta_ao_formulario_limpo_e_ignora_reenvio(self):
+        dados = dict(self.form(self.client, "/justificar_ponto?motivo=CAPACITACAO"),
+                     motivo="CAPACITACAO", data="2026-12-01")
+        primeiro = self.client.post("/justificar_ponto", data=dados)
+        self.assertEqual(primeiro.status_code, 303)
+        self.assertEqual(primeiro.location, "/justificar_ponto?motivo=CAPACITACAO")
+        tela = self.client.get(primeiro.location)
+        self.assertIn(b"Justificativa enviada", tela.data)
+        self.assertRegex(tela.data, rb'id="data"[^>]*value=""')
+        self.assertEqual(self.client.post("/justificar_ponto", data=dados).status_code, 303)
+        self.assertEqual(system.JustificativaPonto.query.count(), 1)
+        self.assertEqual(self.enviar(data="2026-12-02").status_code, 303)
+        self.assertEqual(system.JustificativaPonto.query.count(), 2)
+
+    def csrf_da_pagina(self, client, caminho):
+        pagina = client.get(caminho).get_data(as_text=True)
+        return re.search(r'name="csrf-token" content="([^"]+)"', pagina).group(1)
+
+    def test_gestao_reune_origens_e_exclui_apenas_o_tipo_selecionado(self):
+        data = date(2026, 12, 1)
+        system.db.session.add_all([
+            system.Agendamento(id=42, funcionario_id=self.user.id, motivo="AB",
+                               data=data, status="deferido"),
+            system.JustificativaPonto(id=42, user_id=self.user.id, motivo="CAPACITACAO",
+                                     data=data, status="em_espera"),
+            system.JustificativaPonto(id=43, user_id=self.outro.id, motivo="DM",
+                                     data=data, data_fim=date(2026, 12, 2), status="em_espera"),
+            system.EsquecimentoPonto(id=42, user_id=self.user.id, nome="Servidor Teste",
+                                    registro="101", data_esquecimento=data, status="registrado"),
+        ])
+        system.db.session.commit()
+        caminho = "/admin/justificativas"
+        self.assertIn(b"Gerenciar Justificativas", self.admin_client.get(caminho).data)
+        self.assertEqual(self.admin_client.get("/admin/agendamentos").status_code, 200)
+        self.assertEqual(self.client.get(f"{caminho}/ajax").status_code, 403)
+        resposta = self.admin_client.get(f"{caminho}/ajax")
+        self.assertEqual(resposta.status_code, 200)
+        dados = resposta.json["dados"]
+        self.assertEqual(len(dados), 2)
+        itens = {r["tipo"]: r for r in dados[0]["agendamentos"]}
+        self.assertEqual(set(itens), {"agendamento", "justificativa", "esquecimento"})
+        self.assertEqual({r["id"] for r in itens.values()}, {42})
+        self.assertEqual(dados[1]["agendamentos"][0]["data"], "01/12/2026 a 02/12/2026")
+        self.assertIsNotNone(itens["agendamento"]["substituto_url"])
+        self.assertIsNone(itens["justificativa"]["substituto_url"])
+        self.assertIsNone(itens["esquecimento"]["substituto_url"])
+        pendentes = self.admin_client.get(f"{caminho}/ajax?status=em_espera").json
+        self.assertEqual(pendentes["total"], 2)
+        self.assertTrue(all(r["tipo"] == "justificativa" for s in pendentes["dados"] for r in s["agendamentos"]))
+        registrados = self.admin_client.get(f"{caminho}/ajax?status=registrado").json
+        self.assertEqual(registrados["total"], 1)
+        self.assertEqual(registrados["dados"][0]["agendamentos"][0]["tipo"], "esquecimento")
+        csrf = self.csrf_da_pagina(self.admin_client, caminho)
+        headers = {"X-CSRFToken": csrf}
+        excluir = itens["justificativa"]["delete_url"]
+        self.assertEqual(self.admin_client.post(excluir).status_code, 400)
+        csrf_servidor = self.csrf_da_pagina(self.client, "/minhas_justificativas")
+        self.assertEqual(self.client.post(excluir, headers={"X-CSRFToken": csrf_servidor}).status_code, 403)
+        resultado = self.admin_client.post(excluir, headers=headers)
+        self.assertEqual(resultado.status_code, 200)
+        self.assertEqual(resultado.json["removidos"], [42])
+        self.assertEqual(self.admin_client.post(excluir, headers=headers).status_code, 404)
+        self.assertEqual(system.Agendamento.query.count(), 1)
+        self.assertEqual(system.EsquecimentoPonto.query.count(), 1)
+        self.assertEqual(system.JustificativaPonto.query.one().id, 43)
+        self.assertEqual(self.admin_client.post(itens["esquecimento"]["delete_url"], headers=headers).status_code, 200)
+        self.assertEqual(system.EsquecimentoPonto.query.count(), 0)
+
+    def test_servidor_cancela_apenas_seus_pedidos_em_espera(self):
+        data = date(2026, 12, 1)
+        system.db.session.add_all([
+            system.JustificativaPonto(id=51, user_id=self.user.id, motivo="CAPACITACAO", data=data),
+            system.JustificativaPonto(id=52, user_id=self.outro.id, motivo="CAPACITACAO", data=data),
+            system.Agendamento(id=53, funcionario_id=self.user.id, motivo="AB", data=data, status="deferido"),
+        ])
+        system.db.session.commit()
+        csrf = self.csrf_da_pagina(self.client, "/minhas_justificativas")
+        caminho = "/minhas_justificativas/justificativa/"
+        self.assertIn(f'data-url="{caminho}51/cancelar"'.encode(), self.client.get("/minhas_justificativas").data)
+        self.assertEqual(self.client.post(f"{caminho}52/cancelar", data={"csrf_token": csrf}).status_code, 404)
+        self.assertEqual(self.client.post("/delete_agendamento/53", data={"csrf_token": csrf}).status_code, 303)
+        self.assertEqual(system.Agendamento.query.count(), 1)
+        self.assertEqual(self.client.post(f"{caminho}51/cancelar", data={"csrf_token": csrf}).status_code, 303)
+        self.assertEqual(system.JustificativaPonto.query.one().id, 52)
+
+    def test_exclusao_admin_recalcula_saldos_e_preserva_agrupamento_lm(self):
+        data = date(2026, 12, 1)
+        self.user.banco_horas = 90
+        self.user.tre_total = 2
+        self.user.tre_usufruidas = 1
+        system.db.session.add_all([
+            system.BancoDeHoras(funcionario_id=self.user.id, horas=2, minutos=0, total_minutos=120,
+                                data_realizacao=data, motivo="Crédito", status="Deferida"),
+            system.TRE(funcionario_id=self.user.id, dias_folga=2, status="deferida"),
+            system.Agendamento(id=61, funcionario_id=self.user.id, motivo="BH", data=data,
+                               status="deferido", horas=0, minutos=30),
+            system.Agendamento(id=62, funcionario_id=self.user.id, motivo="TRE", data=data, status="deferido"),
+            system.Agendamento(id=63, funcionario_id=self.user.id, motivo="LM", data=data,
+                               status="deferido", lote_id="teste"),
+            system.Agendamento(id=64, funcionario_id=self.user.id, motivo="LM", data=date(2026, 12, 2),
+                               status="deferido", lote_id="teste"),
+            system.Agendamento(id=65, funcionario_id=self.outro.id, motivo="LM", data=data,
+                               status="deferido", lote_id="teste"),
+        ])
+        system.db.session.commit()
+        headers = {"X-CSRFToken": self.csrf_da_pagina(self.admin_client, "/admin/justificativas")}
+        for id, removidos in ((61, [61]), (62, [62]), (63, [63, 64])):
+            resposta = self.admin_client.post(f"/admin/delete_agendamento/{id}", headers=headers)
+            self.assertEqual(resposta.status_code, 200)
+            self.assertEqual(resposta.json["removidos"], removidos)
+        system.db.session.refresh(self.user)
+        self.assertEqual(self.user.banco_horas, 120)
+        self.assertEqual(self.user.tre_usufruidas, 0)
+        self.assertEqual(self.user.tre_total, 2)
+        self.assertEqual(system.Agendamento.query.one().id, 65)
 
     def test_legado_de_periodo_e_substituicao_no_calendario(self):
         system.db.session.add(system.JustificativaPonto(
