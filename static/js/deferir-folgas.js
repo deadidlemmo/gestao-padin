@@ -14,7 +14,7 @@
     const count = selection.filter(input => input.checked).length;
     selectAll.checked = count === selection.length;
     selectAll.indeterminate = count > 0 && count < selection.length;
-    batch.querySelector('[type="submit"]').disabled = count === 0;
+    batch.querySelector('[type="submit"]').disabled = processing || count === 0;
     document.getElementById('folgas-selecionadas').textContent =
       count === 1 ? '1 selecionada' : count + ' selecionadas';
   }

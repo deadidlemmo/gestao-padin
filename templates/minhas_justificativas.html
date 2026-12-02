@@ -3,6 +3,7 @@
 {% block title %}Minhas Justificativas{% endblock %}
 
 {% block styles %}
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/ponto-navegacao.css') }}">
   <style>
     :root{
       --bg:#f3f4f6; --ink:#0f172a; --muted:#6b7280; --brand:#0d6efd; --brand-soft:#e0edff;
@@ -170,8 +171,6 @@
     .pagination a, .history-filter{ border:1px solid #1165bd; background:#fff; color:#07549e; padding:6px 10px; border-radius:6px; cursor:pointer; font:inherit; text-decoration:none; }
     .pagination a:hover, .history-filter:hover{ background:#07549e; color:#fff; }
     .pagination span{ font-size:.85rem; color:#555; }
-    .ponto-navegacao{ display:flex; justify-content:flex-end; margin:0 0 12px; }
-    .ponto-navegacao a{ display:inline-flex; align-items:center; gap:7px; min-height:38px; padding:6px 10px; font-weight:700; }
 
     /* Modal (base) */
     .modal{ display:none; position:fixed; z-index:1000; inset:0; background:rgba(0,0,0,.55); justify-content:center; align-items:center; padding:10px; }
@@ -406,7 +405,7 @@
       </div>
 
       <nav class="ponto-navegacao" aria-label="Ações de justificativa">
-        <a class="history-filter" href="{{ url_for('justificar_ponto') }}"><i class="fas fa-plus" aria-hidden="true"></i> Nova justificativa</a>
+        <a class="btn-ghost" href="{{ url_for('justificar_ponto') }}"><i class="fas fa-plus" aria-hidden="true"></i> Nova justificativa</a>
       </nav>
 
       <!-- Card principal -->

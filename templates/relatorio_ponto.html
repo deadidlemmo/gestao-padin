@@ -4,8 +4,13 @@
 
 {% block styles %}
   <style>
-    .filter-form .incluir-espera{ display:flex; align-items:center; justify-content:flex-start; gap:8px; margin-top:10px; font-size:.875rem; }
-    .filter-form .incluir-espera input{ margin:0; }
+    .filter-form .incluir-espera{
+      display:inline-flex; align-self:flex-start; align-items:center; gap:8px;
+      margin:0; font-size:.875rem; font-weight:600; cursor:pointer;
+    }
+    .filter-form .incluir-espera input[type="checkbox"]{
+      flex:0 0 auto; width:1rem; height:1rem; margin:0; padding:0; accent-color:var(--primary);
+    }
     .ponto-em-espera{ display:block; margin-top:4px; color:#854005; font-size:.75rem; font-weight:700; }
     :root{
       --primary:#0d6efd;
@@ -918,7 +923,7 @@
           </div>
           <label class="incluir-espera">
             <input type="checkbox" name="incluir_em_espera" value="1" {% if incluir_em_espera %}checked{% endif %}>
-            Incluir pedidos em espera
+            <span>Incluir justificativas em espera</span>
           </label>
         </form>
       </section>

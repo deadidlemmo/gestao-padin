@@ -3712,53 +3712,17 @@ def _registrar_justificativa_ponto(motivo):
 def deferir_justificativas_ponto():
     if current_user.tipo != "administrador":
         abort(403)
-    if request.method == "POST":
-        novo_status = request.form.get("status")
-        pedido_id = request.form.get("pedido_id", type=int)
-        if novo_status not in {"deferido", "indeferido"} or not pedido_id:
-            abort(400)
-        pedido = db.session.get(JustificativaPonto, pedido_id)
-        if pedido is None:
-            abort(404)
-        try:
-            alterados = JustificativaPonto.query.filter_by(
-                id=pedido_id, status="em_espera"
-            ).update({
-                "status": novo_status,
-                "decidido_em": datetime.datetime.utcnow(),
-                "decidido_por_id": current_user.id,
-            })
-            db.session.commit()
-        except SQLAlchemyError:
-            db.session.rollback()
-            current_app.logger.exception("Falha ao decidir justificativa de ponto %s", pedido_id)
-            flash("Não foi possível registrar a decisão. Tente novamente.", "danger")
-            return redirect(url_for("deferir_justificativas_ponto"), code=303)
+    if request.method == "GET":
+        return redirect(url_for("deferir_folgas"))
 
-        if alterados:
-            _create_user_notification(
-                pedido.user_id,
-                "Justificativa de ponto deferida" if novo_status == "deferido" else "Justificativa de ponto indeferida",
-                MOTIVOS_NOVA_JUSTIFICATIVA[pedido.motivo],
-                level="success" if novo_status == "deferido" else "danger",
-                url=url_for("minhas_justificativas"),
-                kind=f"justificativa_ponto_{novo_status}",
-                entity_type="justificativa_ponto", entity_id=pedido_id,
-            )
-            flash("Decisão registrada.", "success")
-        else:
-            flash("Esta justificativa já foi analisada.", "warning")
-        return redirect(url_for("deferir_justificativas_ponto"), code=303)
-
-    pedidos = JustificativaPonto.query.options(joinedload(JustificativaPonto.usuario)).filter_by(
-        status="em_espera"
-    ).order_by(JustificativaPonto.solicitado_em, JustificativaPonto.id)
-    return render_template(
-        "deferir_justificativas_ponto.html",
-        pagina=pedidos.paginate(per_page=25, error_out=False),
-        motivos=MOTIVOS_FORMULARIO_PONTO,
-        formatar_datahora_brasil=formatar_datahora_brasil,
-    )
+    # Formularios antigos ainda abertos usam pedido_id no endpoint anterior.
+    pedido_id = request.form.get("pedido_id", type=int)
+    if (
+        not pedido_id or not 0 < pedido_id <= 2147483647
+        or request.form.get("status") not in ("deferido", "indeferido")
+    ):
+        abort(400)
+    return _analise_justificativas_ponto(pedido_id_legado=pedido_id)
 
 
 def _send_declaracao_ponto_pdf(nome, usuario, data_inicio, data_fim, motivo, **opcoes):
@@ -4122,7 +4086,7 @@ def agendar():
 
                 _create_user_notification(
                     current_user.id,
-                    "Agendamento registrado",
+                    "Justificativa registrada",
                     body=f"{descricao_motivo} para {notif_data}. Status: em espera.",
                     level="warning",
                     url=url_for("minhas_justificativas"),
@@ -4132,7 +4096,7 @@ def agendar():
                 )
 
                 _notify_admins(
-                    "Novo agendamento aguardando analise",
+                    "Nova justificativa aguardando análise",
                     body=f"{current_user.nome} solicitou {descricao_motivo} para {notif_data}.",
                     level="warning",
                     url=url_for("deferir_folgas"),
@@ -6161,6 +6125,25 @@ def atualizar_conferido():
 _FOLGA_PENDENTE = ("em_espera", "pendente")
 
 
+def _servidor_analise_ponto(pedido):
+    return pedido.usuario if isinstance(pedido, JustificativaPonto) else pedido.funcionario
+
+
+def _referencia_analise_ponto(pedido):
+    # Os IDs do agendamento continuam aceitos no formato antigo.
+    return f"justificativa:{pedido.id}" if isinstance(pedido, JustificativaPonto) else str(pedido.id)
+
+
+def _separar_referencias_analise_ponto(valores):
+    agendamentos, justificativas = set(), set()
+    for valor in valores:
+        codigo = valor.removeprefix("justificativa:")
+        if not re.fullmatch(r"[0-9]{1,10}", codigo) or not 0 < int(codigo) <= 2147483647:
+            raise ValueError("Identificador de justificativa inválido")
+        (justificativas if valor != codigo else agendamentos).add(int(codigo))
+    return sorted(agendamentos), sorted(justificativas)
+
+
 def _chave_solicitacao_folga(folga):
     if folga.motivo == "LM" and folga.lote_id:
         return (folga.funcionario_id, folga.lote_id)
@@ -6188,6 +6171,8 @@ def _formatar_periodo_folga(inicio, fim):
 
 
 def _carregar_selecao_folgas(ids):
+    if not ids:
+        return [], 0
     alvos = Agendamento.query.filter(Agendamento.id.in_(ids)).all()
     chaves = {_chave_solicitacao_folga(folga) for folga in alvos}
     lotes = [chave for chave in chaves if len(chave) == 2]
@@ -6214,6 +6199,20 @@ def _carregar_selecao_folgas(ids):
         else:
             indisponiveis += 1
     return sorted(pendentes, key=lambda g: _ordem_solicitacao_folga(g[0])), indisponiveis
+
+
+def _carregar_selecao_ponto(agendamento_ids, justificativa_ids):
+    grupos, indisponiveis = _carregar_selecao_folgas(agendamento_ids)
+    if justificativa_ids:
+        pedidos = (
+            JustificativaPonto.query.options(selectinload(JustificativaPonto.usuario))
+            .filter(JustificativaPonto.id.in_(justificativa_ids), JustificativaPonto.status == "em_espera")
+            .order_by(JustificativaPonto.id).with_for_update().all()
+        )
+        grupos.extend([pedido] for pedido in pedidos)
+        indisponiveis += len(justificativa_ids) - len(pedidos)
+    grupos.sort(key=lambda grupo: (*_ordem_solicitacao_folga(grupo[0]), _referencia_analise_ponto(grupo[0])))
+    return grupos, indisponiveis
 
 
 def _dados_conflitos_folgas(grupos):
@@ -6302,7 +6301,11 @@ def _resumo_revisao_folgas(grupos, avisos, ids):
         "admin_id": current_user.id,
         "ids": ids,
         "pendentes": [
-            (g[0].id, g[0].motivo, _periodo_solicitacao_folga(g)) for g in grupos
+            (
+                _referencia_analise_ponto(g[0]), _servidor_analise_ponto(g[0]).id,
+                g[0].motivo, g[0].solicitado_em, _periodo_solicitacao_folga(g),
+            )
+            for g in grupos
         ],
         "avisos": avisos,
     }
@@ -6369,8 +6372,8 @@ def _comunicar_decisao_folga(folga_principal, usuario, novo_status, periodo_str)
         )
         _create_user_notification(
             usuario.id,
-            f"Agendamento {decisao_n}",
-            body=f"{motivo_n} de {periodo_str} foi {decisao_n}.",
+            "Justificativa deferida" if novo_status == "deferido" else "Justificativa indeferida",
+            body=f"{MOTIVOS_FORMULARIO_PONTO.get(motivo_n, motivo_n)} · {periodo_str}.",
             level="success" if novo_status == "deferido" else "danger",
             url=url_for("minhas_justificativas"),
             kind=f"agendamento_{decisao_n}",
@@ -6795,6 +6798,10 @@ def _comunicar_decisao_folga(folga_principal, usuario, novo_status, periodo_str)
 @app.route("/deferir_folgas", methods=["GET", "POST"])
 @login_required
 def deferir_folgas():
+    return _analise_justificativas_ponto()
+
+
+def _analise_justificativas_ponto(pedido_id_legado=None):
     administrador = current_user.tipo == "administrador"
     endpoint = url_for("deferir_folgas")
     quer_json = request.accept_mimetypes.best == "application/json"
@@ -6803,24 +6810,43 @@ def deferir_folgas():
         return jsonify(redirect=endpoint) if quer_json else redirect(endpoint, code=303)
 
     def renderizar(revisao=None, selecionadas=()):
-        query = Agendamento.query.options(joinedload(Agendamento.funcionario)).filter(
+        agendamentos = Agendamento.query.options(joinedload(Agendamento.funcionario)).filter(
             Agendamento.status.in_(_FOLGA_PENDENTE)
         )
+        justificativas = JustificativaPonto.query.options(
+            joinedload(JustificativaPonto.usuario)
+        ).filter_by(status="em_espera")
         if not administrador:
-            query = query.filter(Agendamento.funcionario_id == current_user.id)
+            agendamentos = agendamentos.filter(Agendamento.funcionario_id == current_user.id)
+            justificativas = justificativas.filter(JustificativaPonto.user_id == current_user.id)
 
         por_cargo = defaultdict(list)
-        grupos = _agrupar_solicitacoes_folga(query.all()).values()
-        for grupo in sorted(
-            grupos,
-            key=lambda g: (
-                (g[0].funcionario.cargo or "").strip().lower(),
-                _ordem_solicitacao_folga(g[0]),
-            ),
-        ):
-            folga = grupo[0]
-            cargo = folga.funcionario.cargo or "Sem Cargo Definido"
-            por_cargo[cargo].append(folga)
+        grupos = list(_agrupar_solicitacoes_folga(agendamentos.all()).values())
+        grupos.extend([pedido] for pedido in justificativas)
+
+        def ordem(grupo):
+            pedido = grupo[0]
+            cargo = _servidor_analise_ponto(pedido).cargo or ""
+            return (cargo.strip().casefold(), *_ordem_solicitacao_folga(pedido))
+
+        for grupo in sorted(grupos, key=ordem):
+            pedido = grupo[0]
+            servidor = _servidor_analise_ponto(pedido)
+            rotulo = MOTIVOS_FORMULARIO_PONTO.get(pedido.motivo, pedido.motivo)
+            por_cargo[servidor.cargo or "Sem Cargo Definido"].append({
+                "referencia": _referencia_analise_ponto(pedido),
+                "funcionario": servidor,
+                "data": pedido.data,
+                "data_fim": _periodo_solicitacao_folga(grupo)[1],
+                "data_referencia": getattr(pedido, "data_referencia", None),
+                "solicitado_em": pedido.solicitado_em,
+                "status": pedido.status,
+                "motivo": pedido.motivo,
+                "sigla": SIGLAS_PONTO.get(pedido.motivo, pedido.motivo),
+                "rotulo": rotulo,
+                "descricao": getattr(pedido, "descricao", None),
+                "intervalo": getattr(pedido, "intervalo", ""),
+            })
 
         return render_template(
             "deferir_folgas.html",
@@ -6837,17 +6863,22 @@ def deferir_folgas():
         abort(403)
 
     status = (request.form.get("status") or "").strip().lower()
-    em_lote = "folga_ids" in request.form or request.form.get("em_lote") == "1"
-    raw_ids = request.form.getlist("folga_ids" if em_lote else "folga_id")
+    em_lote = pedido_id_legado is None and (
+        "folga_ids" in request.form or request.form.get("em_lote") == "1"
+    )
+    raw_ids = (
+        [f"justificativa:{pedido_id_legado}"] if pedido_id_legado is not None
+        else request.form.getlist("folga_ids" if em_lote else "folga_id")
+    )
     try:
-        ids = sorted({int(valor) for valor in raw_ids})
+        agendamento_ids, justificativa_ids = _separar_referencias_analise_ponto(raw_ids)
     except ValueError:
-        ids = []
+        agendamento_ids, justificativa_ids = [], []
+    ids = [str(id_) for id_ in agendamento_ids] + [f"justificativa:{id_}" for id_ in justificativa_ids]
     if (
         not ids
-        or not all(0 < id_ <= 2147483647 for id_ in ids)
         or status not in ("deferido", "indeferido")
-        or (status == "indeferido" and len(ids) != 1)
+        or (len(ids) != 1 and (not em_lote or status == "indeferido"))
     ):
         flash("Selecione uma solicitação válida para registrar a decisão.", "warning")
         return voltar()
@@ -6862,14 +6893,18 @@ def deferir_folgas():
                 "SELECT pg_advisory_xact_lock(hashtext('folga_system.decisao_folgas'))"
             ))
 
-        grupos, indisponiveis = _carregar_selecao_folgas(ids)
+        grupos, indisponiveis = _carregar_selecao_ponto(agendamento_ids, justificativa_ids)
         if not grupos:
+            if pedido_id_legado is not None and db.session.get(JustificativaPonto, pedido_id_legado) is None:
+                abort(404)
             db.session.rollback()
             flash("As solicitações selecionadas já foram analisadas ou foram removidas.", "info")
             return voltar()
 
         if status == "deferido":
-            avisos = _dados_conflitos_folgas(grupos)
+            # O conflito mede folgas sobrepostas; justificativas como atraso nao
+            # representam uma folga nem reservam uma vaga naquele dia.
+            avisos = _dados_conflitos_folgas([g for g in grupos if isinstance(g[0], Agendamento)])
             if avisos or em_lote:
                 resumo = _resumo_revisao_folgas(grupos, avisos, ids)
                 serializer = URLSafeTimedSerializer(app.secret_key, salt="folgas-confirmacao-v1")
@@ -6898,32 +6933,37 @@ def deferir_folgas():
                     return renderizar(revisao=revisao, selecionadas=ids)
 
         for grupo in grupos:
-            folga = grupo[0]
+            pedido = grupo[0]
+            servidor = _servidor_analise_ponto(pedido)
             periodo = _formatar_periodo_folga(*_periodo_solicitacao_folga(grupo))
-            if not _registrar_decisao_folga(grupo, status):
-                sem_saldo.append(f"{folga.funcionario.nome} ({periodo})")
+            if isinstance(pedido, JustificativaPonto):
+                pedido.status = status
+                pedido.decidido_em = datetime.datetime.utcnow()
+                pedido.decidido_por_id = current_user.id
+            elif not _registrar_decisao_folga(grupo, status):
+                sem_saldo.append(f"{servidor.nome} ({periodo})")
                 continue
-            decididas.append((folga, folga.funcionario, periodo))
-            if folga.motivo == "TRE":
-                tre_usuarios.add(folga.funcionario_id)
+            elif pedido.motivo == "TRE":
+                tre_usuarios.add(pedido.funcionario_id)
+            decididas.append((pedido, servidor, periodo))
 
         for usuario_id in tre_usuarios:
             sync_tre_user(usuario_id, commit=False)
         db.session.commit()
     except SQLAlchemyError:
         db.session.rollback()
-        current_app.logger.exception("Erro ao registrar decisao de folgas.")
+        current_app.logger.exception("Erro ao registrar decisao de justificativas.")
         flash("Não foi possível registrar as decisões. Tente novamente.", "danger")
         return voltar()
 
     if decididas:
         total = len(decididas)
         if status == "indeferido":
-            flash("Solicitação indeferida.", "success")
+            flash("Justificativa indeferida.", "success")
         elif total == 1:
-            flash("1 solicitação deferida.", "success")
+            flash("1 justificativa deferida.", "success")
         else:
-            flash(f"{total} solicitações deferidas.", "success")
+            flash(f"{total} justificativas deferidas.", "success")
     if indisponiveis:
         flash(f"{indisponiveis} solicitação(ões) já analisada(s) ou indisponível(is).", "info")
     if sem_saldo:
@@ -6933,13 +6973,23 @@ def deferir_folgas():
 
     # Os avisos e os arquivos sao produzidos depois de gravar as decisoes.
     falhas = 0
-    for folga, usuario, periodo in decididas:
+    for pedido, usuario, periodo in decididas:
         try:
-            if not _comunicar_decisao_folga(folga, usuario, status, periodo):
+            if isinstance(pedido, JustificativaPonto):
+                _create_user_notification(
+                    usuario.id,
+                    "Justificativa de ponto deferida" if status == "deferido" else "Justificativa de ponto indeferida",
+                    MOTIVOS_FORMULARIO_PONTO.get(pedido.motivo, pedido.motivo),
+                    level="success" if status == "deferido" else "danger",
+                    url=url_for("minhas_justificativas"),
+                    kind=f"justificativa_ponto_{status}",
+                    entity_type="justificativa_ponto", entity_id=pedido.id,
+                )
+            elif not _comunicar_decisao_folga(pedido, usuario, status, periodo):
                 falhas += 1
         except Exception:
             db.session.rollback()
-            current_app.logger.exception("Falha ao comunicar decisao da folga %s", folga.id)
+            current_app.logger.exception("Falha ao comunicar decisao da justificativa %s", _referencia_analise_ponto(pedido))
             falhas += 1
     if falhas:
         flash(

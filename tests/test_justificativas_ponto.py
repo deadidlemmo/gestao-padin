@@ -3,7 +3,7 @@
 import os
 import re
 import unittest
-from datetime import date, time
+from datetime import date, datetime, time
 from unittest.mock import patch
 from urllib.parse import urlparse
 
@@ -76,14 +76,10 @@ class JustificativasTests(unittest.TestCase):
         return self.client.post("/justificar_ponto", data=dados)
 
     def decidir(self, pedido_id, status):
-        resposta = self.admin_client.get("/admin/justificativas-ponto")
-        self.assertEqual(resposta.status_code, 200)
-        pagina = resposta.get_data(as_text=True)
-        csrf = re.search(r'name="csrf-token" content="([^"]+)"', pagina).group(1)
-        return self.admin_client.post(
-            "/admin/justificativas-ponto",
-            data=dict(csrf_token=csrf, pedido_id=pedido_id, status=status),
-        )
+        csrf = self.csrf_da_pagina(self.admin_client, "/deferir_folgas")
+        return self.admin_client.post("/deferir_folgas", data=dict(
+            csrf_token=csrf, folga_id=f"justificativa:{pedido_id}", status=status,
+        ))
 
     def test_menu_e_motivos_institucionais(self):
         home = self.client.get("/index")
@@ -108,6 +104,7 @@ class JustificativasTests(unittest.TestCase):
         self.assertEqual(registro.status, "deferido")
         self.assertFalse(registro.conferido)
         self.assertEqual(system.JustificativaPonto.query.count(), 0)
+        self.assertNotIn(b"Esquecimento da marca", self.admin_client.get("/deferir_folgas").data)
         url = f"/esquecimentos-ponto/{registro.id}/declaracao"
         historico = self.client.get("/minhas_justificativas?q=esquecimento&status=deferido")
         self.assertIn(url.encode(), historico.data)
@@ -200,6 +197,7 @@ class JustificativasTests(unittest.TestCase):
         self.assertEqual(primeiro.location, "/justificar_ponto?motivo=CAPACITACAO")
         tela = self.client.get(primeiro.location)
         self.assertIn(b"Justificativa enviada", tela.data)
+        self.assertIn(b"Solicitar Justificativa", tela.data)
         self.assertRegex(tela.data, rb'id="data"[^>]*value=""')
         self.assertEqual(self.client.post("/justificar_ponto", data=dados).status_code, 303)
         self.assertEqual(system.JustificativaPonto.query.count(), 1)
@@ -209,6 +207,79 @@ class JustificativasTests(unittest.TestCase):
     def csrf_da_pagina(self, client, caminho):
         pagina = client.get(caminho).get_data(as_text=True)
         return re.search(r'name="csrf-token" content="([^"]+)"', pagina).group(1)
+
+    def test_fila_unificada_ordena_por_chegada_e_deferimento_misto_nao_repete(self):
+        data = date(2026, 12, 1)
+        system.db.session.add_all([
+            system.Agendamento(id=41, funcionario_id=self.user.id, motivo="BH", data=data,
+                               data_referencia=data, status="em_espera", horas=1,
+                               solicitado_em=datetime(2026, 11, 24, 9)),
+            system.JustificativaPonto(id=41, user_id=self.user.id, motivo="CAPACITACAO", data=data,
+                                     solicitado_em=datetime(2026, 11, 24, 8)),
+            system.JustificativaPonto(id=42, user_id=self.outro.id, motivo="OUTROS", data=data,
+                                     descricao="Detalhe do registro antigo", hora_inicio=time(8),
+                                     hora_fim=time(9), solicitado_em=datetime(2026, 11, 24, 10)),
+            system.BancoDeHoras(funcionario_id=self.user.id, horas=2, minutos=0, total_minutos=120,
+                                data_realizacao=data, motivo="Plantão", status="Deferida"),
+        ])
+        system.db.session.commit()
+        rota = "/deferir_folgas"
+        tela = self.admin_client.get(rota).get_data(as_text=True)
+        self.assertIn("Deferir Justificativas", tela)
+        self.assertNotIn("Analisar justificativas de ponto", tela)
+        self.assertEqual(tela.count('class="cargo-header"'), 1)
+        self.assertLess(tela.index('value="justificativa:41"'), tela.index('value="41" data-selecionar-folga'))
+        self.assertLess(tela.index('value="41" data-selecionar-folga'), tela.index('value="justificativa:42"'))
+        self.assertIn('title="Capacitação/treinamento"', tela)
+        self.assertRegex(tela, r">\s+CAP\s+</span>")
+        self.assertIn("Detalhe do registro antigo", tela)
+        self.assertIn("08:00 às 09:00", tela)
+        self.assertNotIn(b'value="justificativa:42"', self.client.get(rota).data)
+        csrf = self.csrf_da_pagina(self.admin_client, rota)
+        dados = dict(csrf_token=csrf, folga_ids=["41", "justificativa:41", "justificativa:41"],
+                     em_lote="1", status="deferido")
+        self.assertEqual(self.admin_client.post(rota, data={**dados, "csrf_token": ""}).status_code, 400)
+        csrf_servidor = self.csrf_da_pagina(self.client, rota)
+        self.assertEqual(self.client.post(rota, data={**dados, "csrf_token": csrf_servidor}).status_code, 403)
+        cabecalho = {"Accept": "application/json"}
+        revisao = self.admin_client.post(rota, data=dados, headers=cabecalho).json["revisao"]
+        self.assertIn("2 solicitações selecionadas", revisao)
+        self.assertIn('value="justificativa:41"', revisao)
+        self.assertEqual(system.Agendamento.query.one().status, "em_espera")
+        self.assertEqual(system.db.session.get(system.JustificativaPonto, 41).status, "em_espera")
+        dados["confirmacao"] = re.search(r'name="confirmacao" value="([^"]+)"', revisao).group(1)
+        with patch.object(system, "_comunicar_decisao_folga", return_value=True) as aviso_folga, patch.object(
+            system, "_create_user_notification", wraps=system._create_user_notification
+        ) as aviso_ponto:
+            for _ in range(2):
+                self.assertEqual(self.admin_client.post(rota, data=dados, headers=cabecalho).json, {"redirect": rota})
+            aviso_folga.assert_called_once()
+            aviso_ponto.assert_called_once()
+        self.assertEqual(system.Agendamento.query.one().status, "deferido")
+        pedido = system.db.session.get(system.JustificativaPonto, 41)
+        self.assertEqual(pedido.status, "deferido")
+        self.assertEqual(pedido.decidido_por_id, self.admin.id)
+        self.assertIsNotNone(pedido.decidido_em)
+        self.assertEqual(system.BancoDeHoras.query.filter_by(motivo="BH").count(), 1)
+        self.assertEqual(system._calcular_bh_usuario(self.user.id)["saldo_disponivel_min"], 60)
+        self.assertNotIn(b'value="justificativa:41"', self.admin_client.get(rota).data)
+        link = b"/justificativas-ponto/41/declaracao"
+        self.assertIn(link, self.admin_client.get("/relatorio_ponto?mes=12&ano=2026").data)
+
+    def test_rota_anterior_redireciona_e_aceita_formulario_antigo(self):
+        self.assertEqual(self.enviar().status_code, 303)
+        pedido = system.JustificativaPonto.query.one()
+        caminho = "/admin/justificativas-ponto"
+        resposta = self.admin_client.get(caminho)
+        self.assertEqual(resposta.status_code, 302)
+        self.assertEqual(resposta.location, "/deferir_folgas")
+        self.assertEqual(self.client.get(caminho).status_code, 403)
+        csrf = self.csrf_da_pagina(self.admin_client, resposta.location)
+        dados = dict(csrf_token=csrf, pedido_id=pedido.id, status="indeferido")
+        self.assertEqual(self.admin_client.post(caminho, data={**dados, "pedido_id": 999}).status_code, 404)
+        self.assertEqual(self.admin_client.post(caminho, data=dados).location, "/deferir_folgas")
+        system.db.session.refresh(pedido)
+        self.assertEqual(pedido.status, "indeferido")
 
     def test_gestao_reune_origens_e_exclui_apenas_o_tipo_selecionado(self):
         data = date(2026, 12, 1)

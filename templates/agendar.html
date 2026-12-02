@@ -63,7 +63,7 @@
           AB: {
             short: "Abonada",
             title: "Abonada registrada",
-            overlayTitle: "Agendamento registrado",
+            overlayTitle: "Justificativa registrada",
             overlayText:
               "Sua Abonada foi registrada com sucesso e agora está em análise pela administração.",
             kind: "analise",
@@ -71,7 +71,7 @@
           BH: {
             short: "Banco de Horas",
             title: "Banco de Horas registrado",
-            overlayTitle: "Agendamento registrado",
+            overlayTitle: "Justificativa registrada",
             overlayText:
               "Seu Banco de Horas foi registrado com sucesso e agora está em análise pela administração.",
             kind: "analise",
@@ -79,7 +79,7 @@
           TRE: {
             short: "TRE",
             title: "TRE registrada",
-            overlayTitle: "Agendamento registrado",
+            overlayTitle: "Justificativa registrada",
             overlayText:
               "Sua solicitação de TRE foi registrada com sucesso e agora está em análise pela administração.",
             kind: "analise",
@@ -254,7 +254,7 @@
           <div class="flash-body">
             <div class="flash-title">${
               cat === "success"
-                ? "Agendamento enviado"
+                ? "Justificativa enviada"
                 : cat === "danger"
                   ? "Não foi possível continuar"
                   : cat === "warning"
@@ -562,8 +562,6 @@
         marcacoes.disabled = !esquecimento;
         document.getElementById("rotulo_data").textContent = legado ? "Data da Folga" : "Data da ocorrência";
         document.getElementById("detalhe_dispensa").hidden = option?.value !== "DL";
-        const rotuloEnvio = document.getElementById("rotulo_envio");
-        if (rotuloEnvio) rotuloEnvio.textContent = legado ? "Solicitar Agendamento" : "Enviar justificativa";
         document.getElementById("info_agendamento").hidden = !legado;
 
         const substituicao = document.getElementById("substituicao_group");
@@ -807,14 +805,8 @@
 {% endblock %}
 
 {% block styles %}
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/ponto-navegacao.css') }}">
     <style>
-      .ponto-navegacao { display:flex; justify-content:flex-end; margin:0 0 12px; }
-      .ponto-navegacao a {
-        display:inline-flex; align-items:center; gap:7px; min-height:38px; padding:6px 10px;
-        border:1px solid #b9d6fb; border-radius:6px; background:#fff; color:#07549e;
-        font-size:.9rem; font-weight:700; text-decoration:none;
-      }
-      .ponto-navegacao a:hover { background:#edf5ff; }
       #agendarForm [hidden], #info_agendamento[hidden] { display: none !important; }
       #agendarForm .marcacoes-ponto {
         min-width: 0;
@@ -2079,7 +2071,7 @@
           Enviando sua solicitação
         </p>
         <p id="mobileSubmitText" class="mobile-submit-text">
-          Estamos registrando sua folga no sistema.
+          Estamos registrando sua justificativa.
         </p>
       </div>
     </div>
@@ -2127,7 +2119,7 @@
               <div class="flash-title">
                 {% if category == 'justificativa_enviada' %} Justificativa enviada
                 {% elif category == 'esquecimento_deferido' %} Esquecimento deferido automaticamente
-                {% elif flash_cat == 'success' %} Agendamento enviado {% elif
+                {% elif flash_cat == 'success' %} Justificativa enviada {% elif
                 flash_cat == 'danger' %} Não foi possível concluir {% elif
                 flash_cat == 'warning' %} Atenção {% else %} Informação {% endif
                 %}
@@ -2158,7 +2150,7 @@
         </div>
 
         <nav class="ponto-navegacao" aria-label="Ações de justificativa">
-          <a href="{{ url_for('minhas_justificativas') }}"><i class="fas fa-clipboard-list" aria-hidden="true"></i> Minhas Justificativas</a>
+          <a class="btn-ghost" href="{{ url_for('minhas_justificativas') }}"><i class="fas fa-clipboard-list" aria-hidden="true"></i> Minhas Justificativas</a>
         </nav>
 
         <div class="card-agendar">
@@ -2369,7 +2361,7 @@
               <div class="submit-row">
                 <button type="submit" id="submitBtn" class="submit-btn">
                   <i class="fas fa-calendar-check"></i>
-                  <span id="rotulo_envio">{{ 'Solicitar Agendamento' if escolhido in motivos_legados else 'Enviar justificativa' }}</span>
+                  <span>Solicitar Justificativa</span>
                 </button>
               </div>
             </div>
@@ -2378,7 +2370,7 @@
 
         <div class="info-section" id="info_agendamento" {% if escolhido not in motivos_legados %}hidden{% endif %}>
           <h2>
-            <i class="fas fa-info-circle"></i> Acompanhamento do seu agendamento
+            <i class="fas fa-info-circle"></i> Acompanhamento da justificativa
           </h2>
           <p>
             Ao enviar sua solicitação, você receberá um

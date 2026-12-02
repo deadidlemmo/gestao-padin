@@ -1,0 +1,30 @@
+.ponto-navegacao {
+  display: flex;
+  justify-content: flex-end;
+  margin: 0 0 12px;
+}
+
+/* Same secondary navigation variant as the TRE form. */
+.ponto-navegacao .btn-ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 44px;
+  border: 2px solid #e5e7eb;
+  border-radius: 12px;
+  padding: .7rem 1rem;
+  background: #fff;
+  color: #111827;
+  font-size: .93rem;
+  font-weight: 700;
+  line-height: 1.2;
+  text-decoration: none;
+  transition: background .2s ease, color .2s ease, border-color .2s ease;
+}
+
+.ponto-navegacao .btn-ghost:hover {
+  background: #f9fafb;
+  border-color: #d1d5db;
+  color: #0f172a;
+}

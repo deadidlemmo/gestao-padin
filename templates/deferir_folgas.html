@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}Deferir Folgas - E.M José Padin Mouta{% endblock %}
+{% block title %}Deferir Justificativas - E.M José Padin Mouta{% endblock %}
 
 {% block styles %}
   <style>
@@ -201,7 +201,7 @@
 
     .page-header-icon i { font-size: 22px; }
     .page-header-content { display: flex; flex-direction: column; gap: 4px; }
-    .page-header-title { font-size: 1.15rem; font-weight: 800; margin: 0; color: var(--text-main); }
+    .page-header-title { font-size: 1.15rem; font-weight: 800; margin: 0; color: var(--text-main); text-align: left; }
     .page-header-subtitle { font-size: 0.9rem; margin: 0; color: var(--text-muted); }
 
     @media (max-width: 600px) {
@@ -386,7 +386,7 @@
       background: #f8fafc;
     }
 
-    .lote-toolbar label { min-height: 36px; font-size: .85rem; font-weight: 700; }
+    .lote-toolbar label { min-height: 36px; margin: 0; font-size: .85rem; font-weight: 700; }
 
     .lote-status {
       margin-left: auto;
@@ -419,9 +419,9 @@
     .decision-btn:hover { background: #f1f5f9; }
     .decision-btn--primary { background: #166534; border-color: #166534; color: #fff; }
     .decision-btn--primary:hover { background: #14532d; }
-    .decision-btn:disabled, .form-acoes .button:disabled { opacity: .6; cursor: wait; }
-    .lote-toolbar .decision-btn:disabled { cursor: default; }
-    .decision-btn:focus-visible, .pedido-checkbox:focus-visible, .form-acoes .button:focus-visible {
+    .decision-btn:disabled, .button:disabled { opacity: .6; cursor: wait; }
+    .lote-toolbar:not([aria-busy]) .button:disabled { cursor: default; }
+    .decision-btn:focus-visible, .pedido-checkbox:focus-visible, .button:focus-visible {
       outline: 3px solid #2563eb;
       outline-offset: 2px;
     }
@@ -557,13 +557,20 @@
       line-height: 1;
     }
 
+    .lote-toolbar .button {
+      flex: 0 0 auto;
+      min-height: 36px;
+      min-width: 152px;
+      padding-inline: 14px;
+    }
+
     .deferir {
       background-color: #0fb300;
       color: #ffffff;
       box-shadow: 0 4px 10px rgba(15,179,0,0.5);
     }
 
-    .deferir:hover {
+    .deferir:not(:disabled):hover {
       background-color: #0d8a00;
       box-shadow: 0 6px 14px rgba(15,179,0,0.65);
       transform: translateY(-1px);
@@ -652,6 +659,7 @@
     }
     .revisao-erro { margin: 0 0 12px; }
     .lote-toolbar [hidden] { display: none; }
+    .justificativa-detalhe { display: block; margin-top: 4px; overflow-wrap: anywhere; }
 
     footer {
       position: static;
@@ -707,7 +715,7 @@
 
     @media (max-width: 520px) {
       .content-card { padding: 12px 11px; }
-      .lote-toolbar .decision-btn { width: 100%; }
+      .lote-toolbar .button { width: 100%; min-height: 40px; font-size: .82rem; }
       .revisao-topo, .revisao-corpo, .revisao-acoes { padding: 12px; }
       .revisao-acoes .decision-btn { flex: 1 1 auto; }
     }
@@ -730,13 +738,10 @@
           <i class="fas fa-calendar-check"></i>
         </div>
         <div class="page-header-content">
-          <p class="page-header-title">Deferir Folgas</p>
+          <h1 class="page-header-title">Deferir Justificativas</h1>
           <p class="page-header-subtitle">
             Solicitações por cargo, em ordem de chegada.
           </p>
-          {% if administrador %}
-            <a href="{{ url_for('deferir_justificativas_ponto') }}">Analisar justificativas de ponto</a>
-          {% endif %}
         </div>
       </div>
 
@@ -771,7 +776,7 @@
       <div class="content-card">
         <h2 class="content-title">
           <i class="fas fa-clipboard-list"></i>
-          Solicitações pendentes
+          Justificativas pendentes
         </h2>
 
         {% if folgas_por_cargo %}
@@ -784,8 +789,8 @@
                 Marcar todas
               </label>
               <span class="lote-status" id="folgas-selecionadas" aria-live="polite"></span>
-              <button type="submit" name="status" value="deferido" class="decision-btn decision-btn--primary">
-                <i class="fas fa-check-double" aria-hidden="true"></i> Deferir selecionadas
+              <button type="submit" name="status" value="deferido" class="button deferir">
+                <i class="fas fa-check" aria-hidden="true"></i> Deferir selecionadas
               </button>
             </form>
           {% endif %}
@@ -831,10 +836,10 @@
                             {% if administrador %}
                               <label class="pedido-servidor">
                                 <input type="checkbox" class="pedido-checkbox" form="deferir-lote" name="folga_ids"
-                                       value="{{ folga.id }}" data-selecionar-folga
-                                       {% if folga.id in selecionadas %}checked{% endif %}
-                                       aria-label="Selecionar {{ folga.funcionario.nome }} em {{ dt_ini.strftime('%d/%m/%Y') }}">
-                                <span>{{ folga.funcionario.nome }}</span>
+                                       value="{{ folga.referencia }}" data-selecionar-folga
+                                       {% if folga.referencia in selecionadas %}checked{% endif %}
+                                       aria-label="Selecionar {{ folga.rotulo }} de {{ folga.funcionario.nome }} em {{ dt_ini.strftime('%d/%m/%Y') }}">
+                                <span title="RF {{ folga.funcionario.registro }}">{{ folga.funcionario.nome }}</span>
                               </label>
                             {% else %}
                               {{ folga.funcionario.nome }}
@@ -842,13 +847,11 @@
                           </td>
 
                           <td data-label="Motivo">
-                            {% if has_range %}
-                              <span class="period-pill" title="Registro por período">
-                                <i class="fas fa-calendar-days"></i> {{ folga.motivo }}
-                              </span>
-                            {% else %}
-                              {{ folga.motivo }}
-                            {% endif %}
+                            <span {% if has_range %}class="period-pill"{% endif %} title="{{ folga.rotulo }}" aria-label="{{ folga.rotulo }}">
+                              {% if has_range %}<i class="fas fa-calendar-days" aria-hidden="true"></i>{% endif %}
+                              {{ folga.sigla }}
+                            </span>
+                            {% if folga.descricao %}<small class="justificativa-detalhe">{{ folga.descricao }}</small>{% endif %}
                           </td>
 
                           <td data-label="Status">
@@ -885,6 +888,7 @@
                             {% else %}
                               {{ dt_ini.strftime('%d/%m/%Y') }}
                             {% endif %}
+                            {% if folga.intervalo %}<small class="justificativa-detalhe">{{ folga.intervalo }}</small>{% endif %}
                           </td>
 
                           <td data-label="Solicitado em">
@@ -910,7 +914,7 @@
                           <td class="cell-acoes">
                             <form method="POST" class="form-acoes" data-deferir-form data-submit-guard="off">
                               <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-                              <input type="hidden" name="folga_id" value="{{ folga.id }}" />
+                              <input type="hidden" name="folga_id" value="{{ folga.referencia }}" />
                               <div class="buttons">
                                 <button type="submit" name="status" value="deferido" class="button deferir">
                                   <i class="fas fa-check"></i> Deferir
@@ -934,7 +938,7 @@
         {% else %}
           <div class="no-data">
             <i class="fas fa-info-circle"></i>
-            <span>Não há folgas pendentes para deferir.</span>
+            <span>Não há justificativas pendentes para deferir.</span>
           </div>
         {% endif %}
       </div>
